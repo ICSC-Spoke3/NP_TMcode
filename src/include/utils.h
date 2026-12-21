@@ -51,15 +51,20 @@ class VirtualAsciiFile;
  * and the CPU one that inverts the matrices of a process without GPU, or the
  * ones that a GPU failed to invert (`DEVICE_POLICY=USE_CPU_FALLBACK`).
  *
+ * With `quad` and `on_gpu` (the double-double inversion of `USE_QUADRUPLE=1`
+ * on a GPU, in any build), the workspace is the double-double copy of the
+ * matrix (`n * n * sizeof(dd_complex)`, 32 bytes per element).
+ *
  * \param n: `np_int` Number of rows (and columns) of the matrix.
  * \param invert_mode: `short` Inversion mode (one of the `RuntimeSettings::INV_MODE_*` values).
  * \param refine: `bool` Whether iterative refinement is enabled.
  * \param on_gpu: `bool` Whether the GPU back end inverts the matrix (optional, default is true).
+ * \param quad: `bool` Whether the matrix is inverted in double-double precision (optional, default is false).
  * \return size: `long` Workspace size in bytes.
  *
  * \note Mirrored in `src/scripts/nptm_estimates.py`: change it there too.
  */
-long get_inversion_workspace(np_int n, short invert_mode, bool refine, bool on_gpu = true);
+long get_inversion_workspace(np_int n, short invert_mode, bool refine, bool on_gpu = true, bool quad = false);
 
 /**
  * \brief Device memory needed to invert a matrix on the GPU.
@@ -82,18 +87,25 @@ long get_inversion_workspace(np_int n, short invert_mode, bool refine, bool on_g
  *   by each thread between inversions.
  *
  * In builds without MAGMA or cuBLAS, the matrices are inverted on the CPU and
- * the result is 0. The offload pipeline of `np_cluster` builds the matrix on
+ * the result is 0.
+ *
+ * With `quad` (the double-double inversion of `USE_QUADRUPLE=1`, in any
+ * build), the device holds the matrix, the inverse and the workspace of the
+ * triangular solves in double-double precision (three n x n matrices of 32
+ * bytes per element) and the pivots (`n * sizeof(long long)`); the
+ * inversion mode and the refinement setting do not matter. The offload pipeline of `np_cluster` builds the matrix on
  * the GPU and inverts it there with the same MAGMA routines; its other
  * arrays are small and not counted.
  *
  * \param n: `np_int` Number of rows (and columns) of the matrix.
  * \param invert_mode: `short` Inversion mode (one of the `RuntimeSettings::INV_MODE_*` values).
  * \param refine: `bool` Whether iterative refinement is enabled.
+ * \param quad: `bool` Whether the matrix is inverted in double-double precision (optional, default is false).
  * \return size: `long` Device memory in bytes, for each thread that inverts a matrix.
  *
  * \note Mirrored in `src/scripts/nptm_estimates.py`: change it there too.
  */
-long get_device_inversion_size(np_int n, short invert_mode, bool refine);
+long get_device_inversion_size(np_int n, short invert_mode, bool refine, bool quad = false);
 
 /**
  * \brief Write a double complex matrix to a text file.
@@ -192,6 +204,25 @@ void agree_on_errors(const mixMPI *mpidata, int local_code, const std::string& l
 void share_setup_status(const mixMPI *mpidata, int status);
 
 /**
+ * \brief Remove the files that MPI process 0 wrote before the set-up failed.
+ *
+ * A run that stops before the calculation leaves no output: the copies of
+ * the scatterer configuration (`c_OEDFB`, `c_TEDF`, `c_TEDF.hd5`), if this
+ * run wrote them, and the timing log, which is closed first.
+ *
+ * \param output_path: `const std::string &` The output folder.
+ * \param configuration_written: `bool` Whether this run wrote the copies
+ * of the scatterer configuration.
+ * \param timing_file: `FILE *` The timing log (NULL if none).
+ * \param timing_name: `const std::string &` The name of the timing log
+ * (empty if none).
+ */
+void remove_setup_outputs(
+  const std::string& output_path, bool configuration_written, FILE *timing_file,
+  const std::string& timing_name
+);
+
+/**
  * \brief Receive the result of the set-up of MPI process 0.
  *
  * \param mpidata: `const mixMPI *` MPI data of the process.
@@ -210,6 +241,14 @@ void receive_setup_status(const mixMPI *mpidata);
  * region, `rethrow()` throws the error again in the process that found it,
  * and a `PeerProcessError` in the others, all marked as known to all the
  * processes, so that MPI is finalized normally.
+ *
+ * A scale whose calculation returns an error code (HJV, DME, INDME, OSPV,
+ * matrix inversion) does not stop the loop: the thread counts it with
+ * `scale_failed()`, the output marks it, and the other scales go on. A
+ * scale whose results contain NaN or infinite values is counted with
+ * `scale_nonfinite()`, and its results are written. After the loop, all the processes combine the counts with
+ * `agree_failed_scales()` and `agree_nonfinite_scales()`, and stop with
+ * `stop_on_failed_scales()` once process 0 has written the outputs.
  */
 class ScaleLoopErrors {
 protected:
@@ -217,6 +256,10 @@ protected:
   std::exception_ptr _error;
   //! \brief Exit status of the captured exception (0 if none).
   int _status;
+  //! \brief Number of scales of this process whose calculation failed.
+  int _failed_scales;
+  //! \brief Number of scales of this process whose results contain NaN or infinite values.
+  int _nonfinite_scales;
 
 public:
   /**
@@ -256,6 +299,74 @@ public:
    * \throws NptmError The error of this process, or a `PeerProcessError` if another process failed.
    */
   void rethrow(int global_status);
+
+  /**
+   * \brief Count a scale whose calculation failed.
+   *
+   * Call it from any thread, when the function computing a scale returns a
+   * non-zero error code.
+   */
+  void scale_failed() noexcept;
+
+  /**
+   * \brief Count a scale whose results contain NaN or infinite values.
+   *
+   * Call it from any thread, when the function computing a scale returns 0
+   * and the output of the scale has non-finite values (see the
+   * `has_nonfinite_results()` functions of the output classes).
+   */
+  void scale_nonfinite() noexcept;
+
+  /**
+   * \brief Number of scales of this process whose results contain NaN or infinite values.
+   *
+   * \return count: `int` The number of scales with non-finite results.
+   */
+  int nonfinite_scales() const { return _nonfinite_scales; }
+
+  /**
+   * \brief Combine the counts of scales with non-finite results of all the processes.
+   *
+   * One thread of every MPI process calls it, at the same point, after the
+   * loop on scales.
+   *
+   * \param mpidata: `const mixMPI *` MPI data of the process.
+   * \return total: `int` The number of scales with NaN or infinite results in all the processes.
+   */
+  int agree_nonfinite_scales(const mixMPI *mpidata);
+
+  /**
+   * \brief Number of scales of this process whose calculation failed.
+   *
+   * \return count: `int` The number of failed scales.
+   */
+  int failed_scales() const { return _failed_scales; }
+
+  /**
+   * \brief Combine the counts of failed scales of all the processes.
+   *
+   * One thread of every MPI process calls it, at the same point, after the
+   * loop on scales.
+   *
+   * \param mpidata: `const mixMPI *` MPI data of the process.
+   * \return total: `int` The number of failed scales of all the processes.
+   */
+  int agree_failed_scales(const mixMPI *mpidata);
+
+  /**
+   * \brief Stop if the calculation of some scales failed or gave non-finite results.
+   *
+   * All the processes call it with the results of `agree_failed_scales()`
+   * and `agree_nonfinite_scales()`, process 0 after writing the outputs.
+   *
+   * \param total_failed: `int` The number of failed scales of all the processes.
+   * \param total_nonfinite: `int` The number of scales with NaN or infinite results of all the processes.
+   * \param number_of_scales: `int` The number of scales of the calculation.
+   * \param mpidata: `const mixMPI *` MPI data of the process.
+   * \throws CalculationError In process 0, if some scales failed or gave non-finite results.
+   * \throws PeerProcessError In the other processes, in the same case.
+   */
+  static void stop_on_failed_scales(int total_failed, int total_nonfinite, int number_of_scales, const mixMPI *mpidata);
 };
 
 /**

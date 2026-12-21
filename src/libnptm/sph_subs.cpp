@@ -84,8 +84,9 @@ void aps(double ****zpv, int li, int nsph, ParticleDescriptor *c1, double sqk, d
 	  }
 	}
       }
+      // As in the FORTRAN code, only for the first sphere of each type.
+      gaps[i40] = real(sum) * cofs;
     }
-    gaps[i40] = real(sum) * cofs;
   }
 }
 
@@ -128,7 +129,8 @@ void cbf(int n, dcomplex z, int &nm, dcomplex *csj) {
   else m = msta2(a0, n, 15);
   dcomplex cf0 = 0.0;
   dcomplex cf1 = 1.0e+00 - 100.0;
-  dcomplex cf, cs;
+  // m >= 0, so that the loop sets cf at least once.
+  dcomplex cf = cf1, cs;
   for (int k = m; k >= 0; k--) {
     cf = (2.0 * k + 3.0) * cf1 / z - cf0;
     if (k <= nm) csj[k] = cf;
@@ -721,7 +723,8 @@ void rbf(int n, double x, int &nm, double sj[]) {
   else m = msta2(a0, n, 15);
   double f0 = 0.0;
   double f1 = 1.0e+00 - 100.0;
-  double f;
+  // m >= 0, so that the loop sets f at least once.
+  double f = f1;
   for (int k = m; k >= 0; k--) {
     f = (2.0 * k +3.0) * f1 / x - f0;
     if (k <= nm) sj[k] = f;
@@ -955,7 +958,7 @@ void sphar(
 }
 
 void sscr0(dcomplex &tfsas, int nsph, int lm, double vk, double exri, ParticleDescriptor *c1) {
-  dcomplex sum21, rm, re, csam;
+  dcomplex rm, re, csam;
   const dcomplex cc0 = 0.0 + 0.0 * I;
   const double exdc = exri * exri;
   double ccs = 4.0 * acos(0.0) / (vk * vk);
@@ -996,7 +999,7 @@ void sscr0(dcomplex &tfsas, int nsph, int lm, double vk, double exri, ParticleDe
 }
 
 void sscr2(int nsph, int lm, double vk, double exri, ParticleDescriptor *c1) {
-  dcomplex s11, s21, s12, s22, rm, re, csam, cc;
+  dcomplex s11, s21, s12, s22, rm, re, csam;
   const dcomplex cc0 = 0.0 + 0.0 * I;
   double ccs = 1.0 / (vk * vk);
   csam = -(ccs / (exri * vk)) * (0.0 + 0.5 * I);

@@ -20,10 +20,11 @@
  * \ingroup support
  */
 
+#include <cstdio>
 #include <exception>
 #include <fstream>
 #include <new>
-#include <cstring>
+#include <string>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -74,9 +75,9 @@ using namespace std;
 // Host workspace of a CPU inversion: LAPACK (LU or GESV, the other modes
 // fall back to LU), or lucin().
 static long cpu_inversion_workspace(np_int n, short invert_mode, bool refine) {
-  const long matrix = (long)sizeof(dcomplex) * n * n;
   long result = 0;
 #ifdef USE_LAPACK
+  const long matrix = (long)sizeof(dcomplex) * n * n;
   if (invert_mode != RuntimeSettings::INV_MODE_GESV) invert_mode = RuntimeSettings::INV_MODE_LU;
   result += sizeof(np_int) * n; // pivots
   if (invert_mode == RuntimeSettings::INV_MODE_GESV) result += matrix; // identity matrix
@@ -92,12 +93,14 @@ static long cpu_inversion_workspace(np_int n, short invert_mode, bool refine) {
 }
 //! \endcond
 
-long get_inversion_workspace(np_int n, short invert_mode, bool refine, bool on_gpu) {
+long get_inversion_workspace(np_int n, short invert_mode, bool refine, bool on_gpu, bool quad) {
   // Host memory allocated by one call of invert_matrix() on an n x n matrix,
   // besides the matrix itself, for the back end selected at build time.
-  const long matrix = (long)sizeof(dcomplex) * n * n;
   long result = 0;
+  // Double-double copy of the matrix (dd_complex: 4 doubles).
+  if (quad && on_gpu) return 4L * (long)sizeof(double) * n * n;
 #ifdef USE_MAGMA
+  const long matrix = (long)sizeof(dcomplex) * n * n;
   if (!on_gpu) return cpu_inversion_workspace(n, invert_mode, refine);
   result += sizeof(magma_int_t) * n; // pivots
   if (invert_mode == RuntimeSettings::INV_MODE_GESV) {
@@ -119,7 +122,10 @@ long get_inversion_workspace(np_int n, short invert_mode, bool refine, bool on_g
   return result;
 }
 
-long get_device_inversion_size(np_int n, short invert_mode, bool refine) {
+long get_device_inversion_size(np_int n, short invert_mode, bool refine, bool quad) {
+  // Double-double inversion: matrix, inverse and solve workspace (dd_complex:
+  // 4 doubles per element) and pivots (long long).
+  if (quad) return 3L * 4L * (long)sizeof(double) * n * n + (long)sizeof(long long) * n;
   const long matrix = (long)sizeof(dcomplex) * n * n;
   const long vector = (long)sizeof(dcomplex) * n;
   // Panel and work arrays of the LU routines: n x nb, with the largest
@@ -188,7 +194,6 @@ int write_matrix_as_ppm(
   } else if (mode.compare("IMAG") == 0) {
     function = &imag;
   }
-  int64_t mn = m * n;
   int64_t ppm_height = (row_bin > 1) ? m / row_bin : m;
   int64_t ppm_width = (col_bin > 1) ? n / col_bin : n;
   const int height_spare = m % row_bin;
@@ -329,6 +334,37 @@ void receive_setup_status(const mixMPI *mpidata) {
   if (status != 0) throw PeerProcessError(status);
 }
 
+void remove_setup_outputs(
+  const std::string& output_path, bool configuration_written, FILE *timing_file,
+  const std::string& timing_name
+) {
+  if (configuration_written) {
+    std::remove((output_path + "/c_OEDFB").c_str());
+    std::remove((output_path + "/c_TEDF").c_str());
+    std::remove((output_path + "/c_TEDF.hd5").c_str());
+  }
+  if (timing_file != NULL) fclose(timing_file);
+  if (!timing_name.empty()) std::remove(timing_name.c_str());
+}
+
+/*! \brief The description of an error, as it goes after the category.
+ *
+ * The logger adds the `[ERROR]` tag and the line end: a description that
+ * carries them already (older messages) is trimmed, so that they appear once.
+ *
+ * \param text: `const char *` The description of the exception.
+ * \return description: `std::string` The trimmed description.
+ */
+static std::string error_description(const char *text) {
+  std::string description(text);
+  const std::string tag = "[ERROR] ";
+  while (description.compare(0, tag.size(), tag) == 0) description.erase(0, tag.size());
+  while (!description.empty() && (description.back() == '\n' || description.back() == ' ')) {
+    description.pop_back();
+  }
+  return description;
+}
+
 int report_stopping_error(const std::exception& ex, const mixMPI *mpidata) {
   Logger logger(LOG_DEBG);
   std::string where = (mpidata != NULL && mpidata->nprocs > 1) ?
@@ -337,7 +373,7 @@ int report_stopping_error(const std::exception& ex, const mixMPI *mpidata) {
   if (peer != NULL) return peer->exit_code();
   const NptmError *nptm = dynamic_cast<const NptmError *>(&ex);
   if (nptm != NULL) {
-    logger.err(where + nptm->category() + ": " + nptm->what() + "\n");
+    logger.err(where + nptm->category() + ": " + error_description(nptm->what()) + "\n");
     return nptm->exit_code();
   }
   if (dynamic_cast<const std::bad_alloc *>(&ex) != NULL) {
@@ -348,11 +384,11 @@ int report_stopping_error(const std::exception& ex, const mixMPI *mpidata) {
     );
     return NPTM_EXIT_MEMORY;
   }
-  logger.err(where + "internal error: " + ex.what() + "\n");
+  logger.err(where + "internal error: " + error_description(ex.what()) + "\n");
   return NPTM_EXIT_INTERNAL;
 }
 
-ScaleLoopErrors::ScaleLoopErrors() : _error(nullptr), _status(0) { }
+ScaleLoopErrors::ScaleLoopErrors() : _error(nullptr), _status(0), _failed_scales(0), _nonfinite_scales(0) { }
 
 void ScaleLoopErrors::capture() noexcept {
   std::exception_ptr current = std::current_exception();
@@ -410,4 +446,59 @@ void ScaleLoopErrors::rethrow(int global_status) {
     }
   }
   if (global_status != 0) throw PeerProcessError(global_status);
+}
+
+void ScaleLoopErrors::scale_failed() noexcept {
+#pragma omp atomic
+  _failed_scales++;
+}
+
+void ScaleLoopErrors::scale_nonfinite() noexcept {
+#pragma omp atomic
+  _nonfinite_scales++;
+}
+
+int ScaleLoopErrors::agree_nonfinite_scales(const mixMPI *mpidata) {
+  int total = _nonfinite_scales;
+#ifdef MPI_VERSION
+  if (mpidata != NULL && mpidata->mpirunning) {
+    MPI_Allreduce(&_nonfinite_scales, &total, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  }
+#endif
+  return total;
+}
+
+int ScaleLoopErrors::agree_failed_scales(const mixMPI *mpidata) {
+  int total = _failed_scales;
+#ifdef MPI_VERSION
+  if (mpidata != NULL && mpidata->mpirunning) {
+    MPI_Allreduce(&_failed_scales, &total, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  }
+#endif
+  return total;
+}
+
+void ScaleLoopErrors::stop_on_failed_scales(int total_failed, int total_nonfinite, int number_of_scales, const mixMPI *mpidata) {
+  if (total_failed == 0 && total_nonfinite == 0) return;
+  if (mpidata == NULL || mpidata->rank == 0) {
+    const std::string of_scales = " of " + std::to_string(number_of_scales) + " scales";
+    std::string message;
+    if (total_failed > 0) {
+      message = "the calculation failed for " + std::to_string(total_failed) + of_scales
+        + " (see the errors above, and the STOP lines of the legacy output file)";
+    }
+    if (total_nonfinite > 0) {
+      if (total_failed > 0) message += ", and the results of ";
+      else message = "the results of ";
+      message += std::to_string(total_nonfinite) + of_scales
+        + " contain NaN or infinite values (see the warnings above)";
+    }
+    if (total_failed == number_of_scales) message += ": no scale was computed";
+    else if (total_failed > 0) message += ": the output files hold the results of the other scales";
+    else message += ": the output files hold the results of all the scales";
+    CalculationError error(message);
+    error.set_all_processes();
+    throw error;
+  }
+  throw PeerProcessError(NPTM_EXIT_INTERNAL);
 }

@@ -25,9 +25,13 @@ std::string *load_file(const std::string& file_name, int *count = 0) {
   List<std::string> *file_lines = new List<std::string>();
   std::string line;
   if (input_file.is_open()) {
+    // Files with Windows line ends (CRLF) keep a '\r' at the end of each
+    // line: drop it, so that the values and the options compare correctly.
     getline(input_file, line);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
     file_lines->set(0, line);
     while (getline(input_file, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
       file_lines->append(line);
     }
     input_file.close();

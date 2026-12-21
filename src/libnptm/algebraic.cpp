@@ -69,6 +69,11 @@ using namespace std;
 #include "../include/algebraic.h"
 #endif
 
+#ifdef ENABLE_QUADS
+#include <vector>
+#include "../include/matrix_inverse_omp.h"
+#endif // ENABLE_QUADS
+
 // >>> FALL-BACK FUNCTIONS DECLARATION <<< //
 extern void lucin(dcomplex **am, const np_int nddmst, np_int n, int &ier);
 // >>>   END OF FALL-BACK FUNCTIONS    <<< //
@@ -110,6 +115,54 @@ static void cpu_invert(dcomplex **mat, np_int size, int &ier, const RuntimeSetti
   lucin(mat, size, size, ier);
 #endif
 }
+
+#ifdef ENABLE_QUADS
+// Invert a matrix in double-double precision on an OpenMP device: the
+// matrix is converted (exactly) to double-double, inverted by
+// invert_matrix_omp(), and the inverse is rounded to double. A singular
+// matrix is left unchanged and reported through ier, as by the other back
+// ends.
+static void quad_invert(dcomplex **mat, np_int size, int &ier, int device, int jxi488, const RuntimeSettings& rs) {
+  const long long n = size;
+  const long long nn = n * n;
+  dcomplex *values = mat[0];
+  std::vector<dd_complex> buffer;
+  try {
+    buffer.resize(nn);
+  } catch (const std::bad_alloc &ex) {
+    throw MemoryError(
+      "could not allocate the " + to_string((sizeof(dd_complex) * nn) / 1048576)
+      + " MiB of host memory of the double-double copy of the matrix"
+    );
+  }
+  for (long long i = 0; i < nn; i++) buffer[i] = dd_complex(real(values[i]), imag(values[i]));
+  double timings[2] = {0.0, 0.0};
+  const long long info = invert_matrix_omp(buffer.data(), buffer.data(), n, device, timings);
+  if (info < 0) {
+    throw NptmError("invert_matrix_omp() was called with illegal argument " + to_string(-info));
+  }
+  if (info > 0) {
+    if (rs.logger != NULL) {
+      rs.logger->log(
+	"double-double LU factorization of scale " + to_string(jxi488) + ": U(" + to_string(info)
+	+ "," + to_string(info) + ") is zero (singular matrix).\n", LOG_WARN
+      );
+    }
+    ier = (int)info;
+    return;
+  }
+  for (long long i = 0; i < nn; i++) {
+    __real__ values[i] = buffer[i].re.hi + buffer[i].re.lo;
+    __imag__ values[i] = buffer[i].im.hi + buffer[i].im.lo;
+  }
+  if (rs.logger != NULL) {
+    rs.logger->log(
+      "double-double inversion of scale " + to_string(jxi488) + " on device " + to_string(device)
+      + ": LU " + to_string(timings[0]) + " s, inverse " + to_string(timings[1]) + " s.\n", LOG_DEBG
+    );
+  }
+}
+#endif // ENABLE_QUADS
 //! \endcond
 
 void invert_matrix(
@@ -117,6 +170,38 @@ void invert_matrix(
   int target_device, const RuntimeSettings& rs
 ) {
   ier = 0;
+#ifdef ENABLE_QUADS
+  if (rs.use_quad_precision) {
+    // USE_QUADRUPLE=1: invert in double-double precision on the GPU of the
+    // process, whatever the inversion mode and the refinement setting.
+    if (quad_device_available(target_device)) {
+      try {
+	quad_invert(mat, size, ier, target_device, jxi488, rs);
+	return;
+      } catch (const DeviceError &ex) {
+	// The matrix is changed only after a successful inversion.
+	if (rs.device_policy != DEVICE_POLICY_USE_CPU_FALLBACK) throw;
+	if (rs.logger != NULL) {
+	  rs.logger->log(
+	    "GPU " + to_string(target_device) + " failed on scale " + to_string(jxi488) + " ("
+	    + ex.what() + "): inverting the matrix on the CPU in double precision "
+	    "(DEVICE_POLICY=USE_CPU_FALLBACK).\n", LOG_WARN
+	  );
+	}
+	ier = 0;
+      }
+    } else if (rs.device_policy != DEVICE_POLICY_USE_CPU_FALLBACK) {
+      throw DeviceError(
+	"no GPU for the double-double matrix inversion of scale " + to_string(jxi488)
+	+ " (USE_QUADRUPLE=1): set DEVICE_POLICY=USE_CPU_FALLBACK in the input to invert"
+	" in double precision on the CPU"
+      );
+    }
+    // Without a GPU, check_quad_precision() has already warned once.
+    cpu_invert(mat, size, ier, rs);
+    return;
+  }
+#endif // ENABLE_QUADS
 #if defined(USE_MAGMA) || defined(USE_CUBLAS)
   if (target_device >= 0) {
     try {

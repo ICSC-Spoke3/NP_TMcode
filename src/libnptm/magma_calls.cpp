@@ -213,17 +213,10 @@ magma_int_t magma_cms(
   magmaDoubleComplex* rei, int device_id
 ) {
   const magmaDoubleComplex cz0 = MAGMA_Z_MAKE(0.0, 0.0);
-  const magmaDoubleComplex cz1 = MAGMA_Z_MAKE(1.0, 0.0); 
   const int nsph = c1->nsph;
   const int nsphmo = nsph - 1;
-  const int ncou = nsph * nsphmo;
   const int li = c1->li;
-  const int litpo = li + li + 1;
-  const int litpos = litpo * litpo;
   const int le = c1->le;
-  const int lmtpo = c1->lmtpo;
-  const int lmtpos = c1->lmtpos;
-  const int rsize = li * nsph;
   const magma_int_t max_litpo = 2 * li + 1;
   const magma_int_t nlim = li * (li + 2);
   const magma_int_t ndi = nsph * nlim;
@@ -233,8 +226,10 @@ magma_int_t magma_cms(
   const magma_int_t total_iters = num_pairs * li * max_litpo * li * max_litpo;
   magmaDoubleComplex vj = MAGMA_Z_MAKE(real(c1->vj), imag(c1->vj));
 
-  int lut_n1[num_pairs];
-  int lut_n2[num_pairs];
+  // Sphere pairs of the blocks: mapped to the device as array sections.
+  std::vector<int> lut_n1_buffer(num_pairs), lut_n2_buffer(num_pairs);
+  int *lut_n1 = lut_n1_buffer.data();
+  int *lut_n2 = lut_n2_buffer.data();
   for (int n1 = 1; n1 <= nsphmo; n1++) {
     for (int n2 = n1 + 1; n2 <= nsph; n2++) {
       int nbl = ((n1 - 1) * (2 * nsph - n1)) / 2 + n2 - n1;
@@ -243,7 +238,7 @@ magma_int_t magma_cms(
     }
   }
 
-#pragma omp target teams distribute parallel for
+#pragma omp target teams distribute parallel for device(device_id)
   for (magma_int_t iter = 0; iter < size; iter++)
     vec_am[iter] = cz0;
   
@@ -371,7 +366,6 @@ template<int IHI> magmaDoubleComplex magma_ghit(
    * IHI=0 for Hankel, IHI=1 for Bessel, IHI=2 for Bessel from origin;
    * depending on IHI, IPAM=0 gives H or I, IPAM= 1 gives K or L. */
   const magmaDoubleComplex cz0 = MAGMA_Z_MAKE(0.0, 0.0);
-  const magmaDoubleComplex uim = MAGMA_Z_MAKE(0.0, 1.0);
   
   // label 10
   int lm = (le > li) ? le : li;
@@ -459,7 +453,6 @@ template<int IHI> magmaDoubleComplex magma_ghit(
   } else if constexpr (IHI == 1) {
     int litpo = li + li + 1;
     int litpos = litpo * litpo;
-    int nbhj = nblmo * litpo;
     int nby = nblmo * litpos;
     magmaDoubleComplex result = cz0;
     for (int jm44 = 1; jm44 <= 3; jm44++) {
@@ -724,7 +717,14 @@ std::string magma_zinvert_resident(
   {
     // Exceptions cannot leave the target data region: a failure is returned.
     try {
-      if (rs.invert_mode == RuntimeSettings::INV_MODE_LU) { 
+      if (rs.use_refinement) {
+	// The matrix was built on the device: magma_newton() needs the
+	// original on the host (h_a), and leaves there the unrefined inverse.
+	magma_zgetmatrix(m, m, a, m, h_a, m, queue);
+      }
+      // np_cluster replaces RBT and SVD by LU (see cluster.cpp): any mode
+      // other than GESV is inverted with LU.
+      if (rs.invert_mode != RuntimeSettings::INV_MODE_GESV) {
 	// >>> LU INVERSION <<<
 	magma_int_t ldwork = m * magma_get_zgetri_nb(m); // optimal block size
 	DeviceMatrix dwork; // work space on device
@@ -738,12 +738,13 @@ std::string magma_zinvert_resident(
 	}
 	dwork.release();
 	if (rs.use_refinement && jer == 0) {
-	  // magma_newton makes a back-up copy of the unrefined inverted
-	  // matrix on the host. If refinement fails, the err flag is set
-	  // to a non-zero value, to prevent corrupting the inverted matrix.
+	  // magma_newton() leaves the unrefined inverse on the host. If the
+	  // refinement fails (with a warning), the unrefined inverse goes back
+	  // to the device, where the T-matrix is computed and from which the
+	  // target data region maps the matrix back: the inversion is valid.
 	  ref_err = magma_newton(rs, h_a, m, a, queue);
-	  if (ref_err != 0) {
-	    jer = (int)ref_err;
+	  if (ref_err != MAGMA_SUCCESS) {
+	    magma_zsetmatrix(m, m, h_a, m, a, m, queue);
 	  }
 	}
 	// >>> END OF LU INVERSION <<<
@@ -764,16 +765,14 @@ std::string magma_zinvert_resident(
 	magma_zcopy(mm, d_id.ptr, 1, a, 1, queue); // copy d_id -> a;
 	d_id.release();
 	if (rs.use_refinement && jer == 0) {
-	  // magma_newton makes a back-up copy of the unrefined inverted
-	  // matrix on the host. If refinement fails, the err flag is set
-	  // to a non-zero value, to prevent corrupting the inverted matrix.
+	  // magma_newton() leaves the unrefined inverse on the host. If the
+	  // refinement fails (with a warning), the unrefined inverse goes back
+	  // to the device, where the T-matrix is computed and from which the
+	  // target data region maps the matrix back: the inversion is valid.
 	  ref_err = magma_newton(rs, h_a, m, a, queue);
-	  if (ref_err != 0) {
-	    jer = (int)ref_err;
+	  if (ref_err != MAGMA_SUCCESS) {
+	    magma_zsetmatrix(m, m, h_a, m, a, m, queue);
 	  }
-	}
-	if (ref_err == MAGMA_SUCCESS) { // Refinement did improve the inversion accuracy, so we retireve the refined matrix.
-	  magma_zgetmatrix(m, m, a, m, h_a, m, queue); // copy d_id -> a
 	}
 	// >>> END OF GESV INVERSION <<<
       }
@@ -796,20 +795,12 @@ magma_int_t magma_ztm(
   const magma_int_t k2max = c1->li * (c1->li + 2);
   const magma_int_t k3max = c1->le * (c1->le + 2);
   const magma_int_t nsph = c1->nsph;
-  const magma_int_t ncou = nsph * (nsph - 1);
   const magma_int_t li = c1->li;
-  const magma_int_t litpo = li + li + 1;
-  const magma_int_t litpos = litpo * litpo;
-  const magma_int_t nlim = li * (li + 2);
   const magma_int_t ndi = nsph * li * (li + 2);
   const magma_int_t ndit = ndi + ndi;
   const magma_int_t le = c1->le;
   const magma_int_t nlem = c1->nlem;
   const magma_int_t nlemt = nlem + nlem;
-  const magma_int_t lmtpo = c1->lmtpo;
-  const magma_int_t lmtpos = c1->lmtpos;
-  const magma_int_t ind3j_size = (c1->lm + 1) * c1->lm;
-  const magma_int_t nv3j = c1->nv3j;
   magmaDoubleComplex vj = MAGMA_Z_MAKE(real(c1->vj), imag(c1->vj));
 
   for (magma_int_t n2 = 1; n2 <= nsph; n2++) {
@@ -1123,7 +1114,6 @@ magma_int_t magma_newton(
   const magmaDoubleComplex magma_zero = MAGMA_Z_MAKE(0.0, 0.0);
   const magmaDoubleComplex magma_one = MAGMA_Z_MAKE(1.0, 0.0);
   const magmaDoubleComplex magma_mone = MAGMA_Z_MAKE(-1.0, 0.0);
-  const magmaDoubleComplex magma_two = MAGMA_Z_MAKE(2.0, 0.0);
   const magma_int_t mm = m * m;
   // All the GPU buffers are allocated before the host matrix changes: if the
   // GPU has no room, the refinement is skipped and the unrefined inverse,
@@ -1190,9 +1180,9 @@ magma_int_t magma_newton(
         }
       } else {
 	if (curmax > 0.1) {
-	  sprintf(buffer, "iteration %d achieved limiting residue %.5le. Cannot reach goal. Reverting.\n", ri, curmax);
+	  sprintf(buffer, "refinement iteration %d has the limiting residue %.5le, above the target: the inverse is not refined.\n", ri, curmax);
 	  message = buffer;
-	  rs.logger->log(message);
+	  rs.logger->log(message, LOG_WARN);
 	  err = 1;
 	} else {
 	  sprintf(buffer, "iteration %d achieved limiting residue %.5le. Stopping.\n", ri, curmax);
@@ -1208,9 +1198,9 @@ magma_int_t magma_newton(
 	rs.logger->log(message, LOG_WARN);
       } else {
 	err = 1;
-	sprintf(buffer, "iteration %d has residue %.5le. Reverting to unrefined and stopping.\n", ri, curmax);
+	sprintf(buffer, "refinement iteration %d has residue %.5le, larger than before: the inverse is not refined.\n", ri, curmax);
 	message = buffer;
-	rs.logger->log(message);
+	rs.logger->log(message, LOG_WARN);
       }
       break; // ri for
     }

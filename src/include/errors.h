@@ -223,6 +223,29 @@ public:
   const char* category() const noexcept override { return "device error"; }
 };
 
+/*! \brief Exception for scales whose calculation failed.
+ *
+ * A step of the calculation of a scale (HJV, DME, INDME, OSPV or the
+ * matrix inversion) returned an error code. The programs compute the other
+ * scales and write the outputs, with the failed scales marked, then stop
+ * with this exception (exit status 1, as an internal error).
+ */
+class CalculationError: public NptmError {
+public:
+  /**
+   * \brief Exception instance constructor.
+   *
+   * \param message: `const string &` Description of the problem.
+   */
+  CalculationError(const std::string& message) : NptmError(message, NPTM_EXIT_INTERNAL) { }
+  /**
+   * \brief Name of the category of the problem.
+   *
+   * \return category: `const char *` The category name.
+   */
+  const char* category() const noexcept override { return "calculation error"; }
+};
+
 /*! \brief Exception for a process that stops because another one failed.
  *
  * When an MPI process detects a problem at a point where the processes agree

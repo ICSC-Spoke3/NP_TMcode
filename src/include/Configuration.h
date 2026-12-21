@@ -52,11 +52,34 @@
 #ifndef INCLUDE_CONFIGURATION_H_
 #define INCLUDE_CONFIGURATION_H_
 
+#include <string>
+#include <vector>
+
 /*! \addtogroup model
  * @{
  */
 
 class mixMPI;
+class Logger;
+
+/*! \brief Protrusion from the coating of an inclusion taken as round-off.
+ *
+ * Fraction of the coating radius below which a sphere is not reported as
+ * protruding from the external coating (see `check_inclusion()`). Same
+ * value as `PROTRUSION_TOLERANCE` in `src/scripts/nptm_model.py`.
+ */
+#define INCLUSION_PROTRUSION_TOLERANCE 1.0e-9
+
+/*! \brief Distance from the origin, in meters, taken as tiny.
+ *
+ * A sphere centre at a non-zero distance from the origin below this length
+ * is reported by `check_tiny_distances()`: HJV treats only the centres
+ * exactly in the origin apart, and may fail or give NaN results for such a
+ * centre. Same value as `ZERO_TOLERANCE` in `src/scripts/nptm_model.py`,
+ * the default of `geometry_settings:zero_tolerance`, below which the
+ * scripts write the coordinates as 0.
+ */
+#define TINY_DISTANCE_TOLERANCE 1.0e-12
 
 /**
  * \brief Number of values of an angle sweep (start, step, last).
@@ -158,6 +181,8 @@ protected:
   int _ref_iters;
   //! \brief Flag to use target offload, if available.
   bool _offload_flag;
+  //! \brief Flag to invert the matrices in double-double ("quadruple") precision (`USE_QUADRUPLE=1`).
+  bool _quad_precision_flag;
   //! \brief Flag to control AM matrix debug output.
   bool _debug_am;
 
@@ -230,6 +255,8 @@ public:
   const int& ref_iters = _ref_iters;
   //! \brief Read-only view on flag to use target offload, if available.
   const bool& offload_flag = _offload_flag;
+  //! \brief Read-only view on the flag of the double-double ("quadruple") precision inversion.
+  const bool& quad_precision_flag = _quad_precision_flag;
   //! \brief Read-only view on flag to control AM matrix debug output.
   const bool& debug_am = _debug_am;
   
@@ -304,6 +331,17 @@ public:
    */
   void mpibcast(const mixMPI *mpidata);
 #endif
+
+  /**
+   * \brief Replace the inversion algorithm read from the input file.
+   *
+   * MPI process 0 calls it before the configuration is broadcast, when the
+   * program cannot use the algorithm requested (see `np_cluster` with
+   * `USE_OFFLOAD=1`).
+   *
+   * \param mode: `short` The inversion algorithm (a `RuntimeSettings::INV_MODE_*` value).
+   */
+  void set_invert_mode(short mode) { _invert_mode = mode; }
 
   /**
    * \brief Destroy a GeometryConfiguration instance.
@@ -385,6 +423,8 @@ protected:
   bool _use_refinement;
   //! \brief Offload flag.
   bool _use_offload;
+  //! \brief Flag to invert the matrices in double-double precision (`USE_QUADRUPLE=1`).
+  bool _use_quad_precision;
   //! \brief Device policy (a `DevicePolicy` value).
   short _device_policy;
 
@@ -414,6 +454,8 @@ public:
   const bool& use_refinement = _use_refinement;
   //! \brief Read-only view on offload flag.
   const bool& use_offload = _use_offload;
+  //! \brief Read-only view on the flag of the double-double (quadruple precision) inversion.
+  const bool& use_quad_precision = _use_quad_precision;
   //! \brief Read-only view on the device policy (a `DevicePolicy` value).
   const short& device_policy = _device_policy;
   //! \brief Pointer to a Logger instance.
@@ -799,6 +841,21 @@ public:
    * \return radius: `double` The requested sphere radius.
    */
   double get_type_radius(int index) const { return _radii_of_spheres[index]; }
+
+  /**
+   * \brief Check the radius and the layer radii of the sphere types.
+   *
+   * The radius of a type (ROS) must be positive. The fractional radii of
+   * its layers (RCF) must be positive, strictly increasing and not larger
+   * than 1, except the last one of type 1 when the configuration has an
+   * external coating (IES = 1, the inclusions). The rules and the messages
+   * are those of `layer_radii_problems()` and `build_model()` in
+   * `src/scripts/nptm_model.py`: keep them identical.
+   *
+   * \return problems: `std::vector<std::string>` One message for each type
+   * with problems (empty if all the types are valid).
+   */
+  std::vector<std::string> check_type_radii() const;
   
   /**
    * \brief Print the contents of the configuration object to terminal.
@@ -887,6 +944,63 @@ int *check_overlaps(
 double get_overlap(
   ScattererConfiguration *sconf, GeometryConfiguration *gconf,
   const int index_0, const int index_1
+);
+
+/**
+ * \brief Check the geometry of an inclusion.
+ *
+ * Type 1 is the host of the inclusion: the first sphere, and no other one,
+ * is of type 1. The external coating (the extra layer of type 1, required)
+ * is centred in the origin and must include all the spheres: a sphere
+ * protrudes by `d + r - R`, with `d` the distance of its centre from the
+ * origin, `r` its radius and `R` the radius of the coating, and protrusions
+ * up to `INCLUSION_PROTRUSION_TOLERANCE` times `R` are round-off. The
+ * messages are those of `find_protrusions()`, `report_protrusions()` and
+ * `build_model()` in `src/scripts/nptm_model.py`: keep them identical.
+ *
+ * \param sconf: `const ScattererConfiguration *` The scatterer configuration.
+ * \param gconf: `const GeometryConfiguration *` The geometry configuration.
+ * \return problems: `std::vector<std::string>` The messages (empty if the
+ * geometry is valid).
+ */
+std::vector<std::string> check_inclusion(
+  const ScattererConfiguration *sconf, const GeometryConfiguration *gconf
+);
+
+/**
+ * \brief Find the sphere centres at a tiny, non-zero distance from the origin.
+ *
+ * The programs warn about them and go on: HJV may then fail for some
+ * scales (reported as failed scales, exit status 1) or give NaN results.
+ * See `TINY_DISTANCE_TOLERANCE`.
+ *
+ * \param sconf: `const ScattererConfiguration *` The scatterer configuration.
+ * \param gconf: `const GeometryConfiguration *` The geometry configuration.
+ * \return warnings: `std::vector<std::string>` The messages (empty if no
+ * centre is at a tiny distance).
+ */
+std::vector<std::string> check_tiny_distances(
+  const ScattererConfiguration *sconf, const GeometryConfiguration *gconf
+);
+
+/**
+ * \brief Stop if the particle model is not valid.
+ *
+ * Applies the checks of `model_maker.py` to the input files, before any
+ * calculation: `ScattererConfiguration::check_type_radii()` and, for an
+ * inclusion, `check_inclusion()` (the overlaps are checked by the
+ * programs with `check_overlaps()`). Each problem is logged as an error.
+ * Only MPI process 0 calls it, when it has read the inputs.
+ *
+ * \param sconf: `const ScattererConfiguration *` The scatterer configuration.
+ * \param gconf: `const GeometryConfiguration *` The geometry configuration.
+ * \param is_inclusion: `bool` Whether the particle is an inclusion.
+ * \param logger: `const Logger *` The logger receiving the messages.
+ * \throws UnrecognizedConfigurationException If the model is not valid (exit status 4).
+ */
+void check_model(
+  const ScattererConfiguration *sconf, const GeometryConfiguration *gconf,
+  bool is_inclusion, const Logger *logger
 );
 
 //! @}

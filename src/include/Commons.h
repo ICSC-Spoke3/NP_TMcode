@@ -411,8 +411,11 @@ public:
 #endif // MPI_VERSION
   
   /*! \brief ParticleDescriptor instance destroyer.
+   *
+   * Virtual, since the programs delete the descriptors of the derived
+   * classes through pointers to this class.
    */
-  ~ParticleDescriptor();
+  virtual ~ParticleDescriptor();
 
   /*! \brief Interface function to return the descriptor type as string.
    *

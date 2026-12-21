@@ -21,7 +21,7 @@ The proper way to install the code and execute it is based on pre-configured bui
    >
    > make
 
-where `CONFIGURE_OPTIONS` are optional arguments used to enable and disable specific code features, such as parallel implementation and GPU offload of calculations. These features are enabled by default, if the local system has the hardware and software ability to support them. See the help pages of the `configure` script for more details on the available optional features.
+where `CONFIGURE_OPTIONS` are optional arguments used to enable and disable specific code features, such as parallel implementation and GPU offload of calculations. These features are enabled by default, if the local system has the hardware and software ability to support them. See the help pages of the `configure` script for more details on the available optional features. `configure` writes its checks to `configure.log`, which starts with the command line used (arguments quoted, ready to be run again), the folder and the influential environment variables that were set: keep it with a build to configure the same build again.
 
 *NOTE on GPU offload:* the OpenMP offload of `np_trapping` can be compiled with `g++` or with `clang++`. With `g++`, each OpenMP thread of a GPU team runs on a whole warp, so the offloaded loops use only a small part of the GPU; `clang++` uses all the threads of the warps and is the recommended compiler for offload builds. To build with `clang++` through an MPI wrapper, select it with the wrapper's environment variable before running `configure` (`OMPI_CXX` for Open MPI, `MPICH_CXX` for MPICH); `configure` records it in `Makefile.in`, so `make` uses the same compiler:
 
@@ -29,7 +29,7 @@ where `CONFIGURE_OPTIONS` are optional arguments used to enable and disable spec
    > ./configure
    > make
 
-Without MPI, use `CXX=clang++ ./configure`. With `clang++`, `configure` detects the GPU architecture with `nvidia-smi` and looks for a CUDA installation (needed for `ptxas`); use `--with-offload-arch=ARCH` (e.g. `sm_89`) and `--with-offload-cuda=PATH` to set them, for instance when building on a machine without a GPU. With `g++`, the default architecture is `sm_70`.
+Without MPI, use `CXX=clang++ ./configure`. With `clang++`, `configure` detects the GPU architecture with `nvidia-smi` and looks for a CUDA installation (needed for `ptxas`); use `--with-offload-arch=ARCH` (e.g. `sm_89`) and `--with-offload-cuda=PATH` to set them, for instance when building on a machine without a GPU. With `g++`, the default architecture is `sm_70`. `configure` enables offloading only if a target region that includes the C and C++ standard headers compiles: if it does not (for instance, with GPU wrapper headers of clang that do not match the C++ library), it warns, disables offloading and keeps the compiler errors in `error.log`.
 
 *NOTE on cuBLAS builds:* without MAGMA, the matrices are inverted with cuSOLVER, which comes with the CUDA toolkit (version 11.1 or later). `configure` enables cuBLAS only if it also finds cuSOLVER.
 

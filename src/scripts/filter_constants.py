@@ -6,12 +6,12 @@
 #   it under the terms of the GNU General Public License as published by
 #   the Free Software Foundation, either version 3 of the License, or
 #   (at your option) any later version.
-#   
+#
 #   This program is distributed in the hope that it will be useful,
 #   but WITHOUT ANY WARRANTY; without even the implied warranty of
 #   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 #   GNU General Public License for more details.
-#   
+#
 #   A copy of the GNU General Public License is distributed along with
 #   this program in the COPYING file. If not, see: <https://www.gnu.org/licenses/>.
 
@@ -23,14 +23,34 @@
 #  with NPTM_code is the number of wavelengths for which the calculation
 #  is executed. This number depends on the definition of the optical functions
 #  of the involved materials. The filter_constants.py script can be used to
-#  extract optimized grids of optical constants.
+#  extract optimized grids of optical functions.
 #
-#  The script requires python3.
+#  The script reads one or more tables of dielectric constants (comma
+#  separated wavelength in meters, real part and imaginary part, with
+#  header lines starting with '#') and selects a subset of the tabulated
+#  wavelengths of each table:
+#  - the first and the last wavelength of the filtering window;
+#  - the significant maxima and minima of the real and imaginary parts
+#    (unless `--no-peaks` is given);
+#  - enough wavelengths that the linear interpolation between the selected
+#    points reproduces every tabulated value within the tolerance
+#    (`--threshold` times the value, but at least `--floor` times the
+#    largest absolute value of that part in the window);
+#  - enough wavelengths that no two consecutive points are farther apart
+#    than the regular step (`--step` in meters, `--rel-step` as a fraction
+#    of the wavelength), where the data allow it.
+#
+#  The selected points are always tabulated points: nothing is extrapolated.
+#  With several tables, the script works on the wavelength range that all of
+#  them cover, and writes every table on the union of the wavelengths
+#  selected for each one, interpolating the original data linearly, so that
+#  all the output files share the same grid (as the exact grid mode of the
+#  model maker and of the model builder requires).
+#
+#  The script requires python3 and numpy (matplotlib for the plots).
 
-import math
 import numpy as np
-#import pdb
-from sys import argv
+import sys
 
 ## \cond
 from nptm_version import __version__
@@ -39,301 +59,517 @@ allow_plots = True
 try:
     import matplotlib.pyplot as plt
 except ImportError:
-    print("WARNING: MATPLOTLIB not found - disabling plots.")
     allow_plots = False
 ## \endcond
 
+## \brief Conversion factors from meters to the units of the plots and of the messages.
+WL_FACTORS = {
+    'nanometers': 1.0e9, 'nm': 1.0e9,
+    'micrometers': 1.0e6, 'um': 1.0e6,
+    'millimeters': 1.0e3, 'mm': 1.0e3,
+    'centimeters': 1.0e2, 'cm': 1.0e2,
+    'decimeters': 1.0e1, 'dm': 1.0e1,
+    'meters': 1.0, 'm': 1.0
+}
+
+## \brief Reasons for selecting a point: added only for the other tables of a common grid.
+REASON_OTHER = 0
+## \brief Reasons for selecting a point: regular step.
+REASON_STEP = 1
+## \brief Reasons for selecting a point: interpolation tolerance.
+REASON_TOLERANCE = 2
+## \brief Reasons for selecting a point: end of the window, or maximum or minimum.
+REASON_PEAK = 3
+
+## \brief Error in the input data or in the command line.
+class FilterError(Exception):
+    ## \brief Build the error.
+    #
+    #  \param[in] message: `str` The description of the error.
+    #  \param[in] exit_code: `int` Exit status of the script (1 for data errors, 2 for usage errors).
+    def __init__(self, message, exit_code=1):
+        super().__init__(message)
+        ## \brief Exit status of the script.
+        self.exit_code = exit_code
+
 ## \brief Main execution code.
 #
-#  `main()` is the function that handles the creation of the code configuration.
-#  It returns an integer value as exit code, using 0 to signal successful execution.
+#  `main()` parses the command line, filters the input tables and writes
+#  the output files.
 #
-#  \returns result: `int` Exit code (0 = SUCCESS).
-def main():
-    result = 0
-    config = parse_arguments()
-    if config['version_mode']:
-        print("filter_constants.py v%s."%__version__)
-    elif (config['help_mode']):
-        print_help()
-    else:
-        if (config['input_files'] == ''):
-            print("ERROR: no input files provided (--in INPUT)!")
-            result = 1
-        else:
-            split_input = config['input_files'].split(',')
-            if (len(split_input) == 1):
-                scan_info = scan_single_file(config, split_input[0])
-                result = scan_info['exit_code']
-                if (result == 0):
-                    wl_factor = 1.0e6
-                    wl_units = config['wl_units']
-                    if (wl_units in ["nanometers", "nm"]):
-                        wl_factor = 1.0e9
-                    elif (wl_units in ["millimeters", "mm"]):
-                        wl_factor = 1.0e3
-                    elif (wl_units in ["centimeters", "cm"]):
-                        wl_factor = 1.0e2
-                    elif (wl_units in ["decimeters", "dm"]):
-                        wl_factor = 1.0e1
-                    elif (wl_units in ["meters", "m"]):
-                        wl_factor = 1.0
-                    write_output_file(config['output_files'], scan_info, wl_factor)
-                    # INFO section
-                    num_filtered_data = scan_info['num_filtered_data']
-                    num_orig_data = scan_info['num_orig_data']
-                    msg_filtered = "{0:d} filtered lines".format(num_filtered_data) if num_filtered_data != 1 else "1 filtered line"
-                    msg_orig = "{0:d} input lines".format(num_orig_data) if num_orig_data != 1 else "1 input line"
-                    max_distance = get_max_distance(scan_info)
-                    msg_distance1 = "INFO: maximum absolute distance was {0:.5g} at {1:.5e} {2:s} in the {3:s} part".format(
-                        max_distance['max_difference'],
-                        max_distance['max_wavelength'],
-                        config['wl_units'],
-                        max_distance['differing_set']
-                    )
-                    msg_distance2 = "      (fitted value is {0:.5g}, actual data value is {1:.5g}).".format(
-                        max_distance['max_fitted'],
-                        max_distance['max_value']
-                    )
-                    print("INFO: extracted %s out of %s."%(msg_filtered, msg_orig))
-                    print(msg_distance1)
-                    print(msg_distance2)
-                    if (config['make_plots']):
-                        plot_data([scan_info], config['wl_units'])
-                # end result == 0 check
+#  \param[in] args: `list(str)` The command line arguments (default: `sys.argv[1:]`).
+#  \returns result: `int` Exit code (0 = SUCCESS, 1 = data error, 2 = usage error).
+def main(args=None):
+    try:
+        config = parse_arguments(sys.argv[1:] if args is None else args)
+        if (config['version_mode']):
+            print("filter_constants.py v%s."%__version__)
+            return 0
+        if (config['help_mode']):
+            print_help()
+            return 0
+        if (len(config['input_files']) == 0):
+            raise FilterError("no input files provided (--in INPUT)!", 2)
+        infos = filter_files(config)
+        units = config['wl_units']
+        factor = WL_FACTORS[units]
+        for info, file_name in zip(infos, config['output_files']):
+            write_output_file(file_name, info, config)
+            quality = get_max_distance(info)
+            if (len(infos) == 1):
+                count = "{0:d} of {1:d} points".format(len(info['wl_filtered']), info['num_window_data'])
             else:
-                split_output = config['output_files'].split(',')
-                aligned_infos = match_multiple_files(config)
-                for i in range(len(aligned_infos)):
-                    info = aligned_infos[i]
-                    ecode = info['exit_code']
-                    file_name = split_output[i]
-                    if (ecode == 0):
-                        write_output_file(file_name, info)
-                        # INFO section
-                        num_filtered_data = info['num_filtered_data']
-                        num_orig_data = info['num_orig_data']
-                        msg_filtered = "{0:d} filtered lines".format(num_filtered_data) if num_filtered_data != 1 else "1 filtered line"
-                        msg_orig = "{0:d} input lines".format(num_orig_data) if num_orig_data != 1 else "1 input line"
-                        max_distance = get_max_distance(info)
-                        msg_distance1 = "INFO: maximum absolute distance was {0:.5g} at {1:.5e} {2:s} in the {3:s} part".format(
-                            max_distance['max_difference'],
-                            max_distance['max_wavelength'],
-                            config['wl_units'],
-                            max_distance['differing_set']
-                        )
-                        msg_distance2 = "      (fitted value is {0:.5g}, actual data value is {1:.5g}).".format(
-                            max_distance['max_fitted'],
-                            max_distance['max_value']
-                        )
-                        print("INFO: extracted %s out of %s."%(msg_filtered, msg_orig))
-                        print(msg_distance1)
-                        print(msg_distance2)
-                        # end INFO section
-                    else:
-                        print("WARNING: scanning {0:s} resulted in error code {1:d}.".format(file_name, ecode))
-                    result += ecode
-                if (result == 0):
-                    if (config['make_plots']):
-                        plot_data(aligned_infos, config['wl_units'])
+                count = "{0:d} points on the common grid ({1:d} selected for it, of {2:d})".format(
+                    len(info['wl_filtered']), info['num_selected'], info['num_window_data']
+                )
+            print("INFO: {0:s}: {1:s} between {2:.5g} and {3:.5g} {4:s}, written to {5:s}.".format(
+                info['file_name'], count, info['wl_filtered'][0] * factor, info['wl_filtered'][-1] * factor,
+                units, file_name
+            ))
+            if (quality['differing_set'] != ""):
+                print("INFO:   largest interpolation error {0:.3g} at {1:.5g} {2:s} in the {3:s} part".format(
+                    quality['max_difference'], quality['max_wavelength'] * factor, units,
+                    quality['differing_set']
+                ))
+                print("INFO:   (interpolated {0:.6g}, tabulated {1:.6g}; {2:.3g} times the tolerance).".format(
+                    quality['max_fitted'], quality['max_value'], quality['max_ratio']
+                ))
+        if (config['make_plots']):
+            if (allow_plots):
+                plot_data(infos, units)
+            else:
+                print("WARNING: matplotlib not found: no plots.")
+    except FilterError as ex:
+        print("ERROR: {0:s}".format(str(ex)))
+        return ex.exit_code
+    return 0
+
+## \brief Read a table of dielectric constants.
+#
+#  The lines that start with '#' are header lines, blank lines are skipped,
+#  and the other lines must hold three comma separated numbers: the
+#  wavelength in meters, the real part and the imaginary part of the
+#  dielectric constant. The wavelengths must be positive and strictly
+#  increasing.
+#
+#  \param[in] file_name: `str` The name of the file.
+#  \returns data: `dict` The header (`header`, `str`) and the arrays of the
+#           wavelengths (`wl`), of the real parts (`reps`) and of the
+#           imaginary parts (`ieps`).
+#  \throws FilterError If the file cannot be read or its format is wrong.
+def read_data_file(file_name):
+    header = ""
+    wl = []
+    reps = []
+    ieps = []
+    try:
+        with open(file_name, 'r') as input_file:
+            for line_number, file_line in enumerate(input_file, start=1):
+                if (file_line.startswith('#')):
+                    header += file_line if file_line.endswith('\n') else file_line + '\n'
+                    continue
+                if (file_line.strip() == ""):
+                    continue
+                split_line = file_line.split(',')
+                if (len(split_line) != 3):
+                    raise FilterError("{0:s}, line {1:d}: expected 3 comma separated values, found \"{2:s}\".".format(
+                        file_name, line_number, file_line.strip()
+                    ))
+                try:
+                    values = [float(item) for item in split_line]
+                except ValueError:
+                    raise FilterError("{0:s}, line {1:d}: invalid number in \"{2:s}\".".format(
+                        file_name, line_number, file_line.strip()
+                    ))
+                if (values[0] <= 0.0):
+                    raise FilterError("{0:s}, line {1:d}: the wavelength must be positive.".format(file_name, line_number))
+                if (len(wl) > 0 and values[0] <= wl[-1]):
+                    raise FilterError("{0:s}, line {1:d}: the wavelengths must be strictly increasing.".format(
+                        file_name, line_number
+                    ))
+                wl.append(values[0])
+                reps.append(values[1])
+                ieps.append(values[2])
+    except OSError as ex:
+        raise FilterError("cannot read {0:s} ({1:s}).".format(file_name, ex.strerror if ex.strerror else str(ex)))
+    if (len(wl) < 2):
+        raise FilterError("{0:s} has fewer than 2 data lines.".format(file_name))
+    return {
+        'header': header,
+        'wl': np.array(wl),
+        'reps': np.array(reps),
+        'ieps': np.array(ieps)
+    }
+
+## \brief Indices of the significant maxima and minima of a sequence.
+#
+#  A maximum or a minimum is significant if it differs from the adjacent
+#  opposite extrema (or from the ends of the sequence) by more than the
+#  tolerance at its position: the small oscillations of noisy data are
+#  ignored. Flat tops count once, at their first point.
+#
+#  \param[in] y: `numpy.ndarray` The values.
+#  \param[in] tol: `numpy.ndarray` The tolerance of each value.
+#  \returns indices: `list(int)` The indices of the significant extrema.
+def find_extrema(y, tol):
+    n = len(y)
+    if (n < 3):
+        return []
+    # Turning points of the sequence without its repeated values.
+    keep = np.insert(np.diff(y) != 0.0, 0, True)
+    idx = np.nonzero(keep)[0]
+    yy = y[idx]
+    if (len(yy) < 3):
+        return []
+    slope = np.sign(np.diff(yy))
+    turns = idx[1:-1][slope[:-1] != slope[1:]]
+    # Candidates with the ends, to measure each turn against its neighbours.
+    points = [0] + list(turns) + [n - 1]
+    result = []
+    for k in range(1, len(points) - 1):
+        i = points[k]
+        if (abs(y[i] - y[points[k - 1]]) > tol[i] and abs(y[i] - y[points[k + 1]]) > tol[i]):
+            result.append(int(i))
     return result
 
-## \brief Maximum distance between input data and linear interpolation of filtered data.
-#  
+## \brief Select the points of one table in a wavelength window.
+#
+#  The selection starts from the first tabulated wavelength of the window
+#  and, from each selected point, takes the farthest tabulated point such
+#  that the linear interpolation between them reproduces all the
+#  tabulated values in between within the tolerance, without going past
+#  the next forced point (end of the window, significant extremum) and
+#  without exceeding the regular step (when the data have a point closer
+#  than the step).
+#
+#  \param[in] data: `dict` The table, as returned by `read_data_file()`.
+#  \param[in] config: `dict` The script configuration.
+#  \param[in] wl_min: `float` Shortest wavelength of the window in meters.
+#  \param[in] wl_max: `float` Longest wavelength of the window in meters.
+#  \returns selection: `dict` The indices of the selected points (`indices`),
+#           the reason of each one (`reasons`, `REASON_*` values) and the
+#           number of tabulated points in the window (`num_window_data`).
+#  \throws FilterError If the window holds fewer than 2 tabulated points.
+def select_points(data, config, wl_min, wl_max):
+    wl = data['wl']
+    inside = np.nonzero((wl >= wl_min * (1.0 - 1.0e-12)) & (wl <= wl_max * (1.0 + 1.0e-12)))[0]
+    if (len(inside) < 2):
+        raise FilterError("fewer than 2 tabulated points between {0:.5g} m and {1:.5g} m.".format(wl_min, wl_max))
+    i0 = int(inside[0])
+    i1 = int(inside[-1])
+    x = wl[i0:i1 + 1]
+    parts = [data['reps'][i0:i1 + 1], data['ieps'][i0:i1 + 1]]
+    tols = []
+    for y in parts:
+        floor = config['floor'] * np.max(np.abs(y))
+        tols.append(np.maximum(config['threshold'] * np.abs(y), floor))
+    n = len(x)
+    forced = {0, n - 1}
+    if (config['force_peaks']):
+        for y, tol in zip(parts, tols):
+            forced.update(find_extrema(y, tol))
+    forced = sorted(forced)
+    indices = [0]
+    reasons = [REASON_PEAK]
+    next_forced = 1 # position in forced
+    i = 0
+    while (i < n - 1):
+        while (forced[next_forced] <= i):
+            next_forced += 1
+        limit = forced[next_forced]
+        gap = max_gap(x[i], config)
+        best = i + 1
+        reason = REASON_PEAK if best == limit else REASON_TOLERANCE
+        j = i + 1
+        while (j <= limit):
+            if (j > i + 1 and x[j] - x[i] > gap * (1.0 + 1.0e-9)):
+                reason = REASON_STEP
+                break
+            if (j > i + 1 and not segment_fits(x, parts, tols, i, j)):
+                reason = REASON_TOLERANCE
+                break
+            best = j
+            reason = REASON_PEAK if j == limit else REASON_TOLERANCE
+            j += 1
+        indices.append(best)
+        reasons.append(reason)
+        i = best
+    return {
+        'indices': [i0 + k for k in indices],
+        'reasons': reasons,
+        'num_window_data': n
+    }
+
+## \brief Largest spacing allowed after a wavelength by the regular step.
+#
+#  \param[in] wl: `float` The wavelength in meters.
+#  \param[in] config: `dict` The script configuration (`step` in meters,
+#             `rel_step` as a fraction of the wavelength; 0 disables them).
+#  \returns gap: `float` The largest spacing in meters (infinite if no step is set).
+def max_gap(wl, config):
+    gap = np.inf
+    if (config['step'] > 0.0):
+        gap = config['step']
+    if (config['rel_step'] > 0.0):
+        gap = min(gap, config['rel_step'] * wl)
+    return gap
+
+## \brief Whether the linear interpolation between two points reproduces the points in between.
+#
+#  \param[in] x: `numpy.ndarray` The wavelengths.
+#  \param[in] parts: `list(numpy.ndarray)` The real and the imaginary parts.
+#  \param[in] tols: `list(numpy.ndarray)` The tolerance of each value of each part.
+#  \param[in] i: `int` Index of the first point.
+#  \param[in] j: `int` Index of the second point (j > i).
+#  \returns fits: `bool` True if every point strictly between i and j is within its tolerance.
+def segment_fits(x, parts, tols, i, j):
+    if (j <= i + 1):
+        return True
+    t = (x[i + 1:j] - x[i]) / (x[j] - x[i])
+    for y, tol in zip(parts, tols):
+        interpolated = y[i] + (y[j] - y[i]) * t
+        if (np.any(np.abs(interpolated - y[i + 1:j]) > tol[i + 1:j] * (1.0 + 1.0e-12))):
+            return False
+    return True
+
+## \brief Filter the input tables on a common grid.
+#
+#  Each table is filtered (`select_points()`) on the window that all the
+#  tables cover, limited by `--wl-start` and `--wl-stop`; the selected
+#  wavelengths of all the tables are merged (points closer than the
+#  wavelength tolerance count once, the forced points first), and every
+#  table is interpolated linearly from its original data on the merged
+#  grid. With one table, the grid is its own selection.
+#
+#  \param[in] config: `dict` The script configuration.
+#  \returns infos: `list(dict)` For each table: its name (`file_name`), header
+#           (`header`), original data (`wl_orig`, `reps_orig`, `ieps_orig`),
+#           number of tabulated points in the window (`num_window_data`),
+#           number of points selected for the table (`num_selected`),
+#           filtered data (`wl_filtered`, `reps_filtered`, `ieps_filtered`),
+#           the reason of each point for that table (`reason`, `REASON_*`),
+#           and the tolerances of the window (`tol_reps`, `tol_ieps`, on
+#           the original wavelengths, 0 outside the window).
+#  \throws FilterError If a table cannot be read or the window is empty.
+def filter_files(config):
+    tables = [read_data_file(name) for name in config['input_files']]
+    wl_min = max(t['wl'][0] for t in tables)
+    wl_max = min(t['wl'][-1] for t in tables)
+    if (len(tables) > 1):
+        for name, t in zip(config['input_files'], tables):
+            if (t['wl'][0] < wl_min or t['wl'][-1] > wl_max):
+                print("WARNING: {0:s} covers {1:.5g} m to {2:.5g} m: only {3:.5g} m to {4:.5g} m, covered by all the files, is used.".format(
+                    name, t['wl'][0], t['wl'][-1], wl_min, wl_max
+                ))
+    if (config['wl_start'] > 0.0):
+        wl_min = max(wl_min, config['wl_start'])
+    if (config['wl_end'] > 0.0):
+        wl_max = min(wl_max, config['wl_end'])
+    if (wl_max <= wl_min):
+        raise FilterError("the wavelength window is empty (from {0:.5g} m to {1:.5g} m).".format(wl_min, wl_max))
+    selections = [select_points(t, config, wl_min, wl_max) for t in tables]
+    # Merged grid: the forced points first, then the others, each one
+    # dropped if it is within the tolerance of a point already taken.
+    candidates = []
+    for t, s in zip(tables, selections):
+        for k, reason in zip(s['indices'], s['reasons']):
+            candidates.append((0 if reason == REASON_PEAK else 1, t['wl'][k]))
+    tolerance = config['wl_tolerance'] if config['wl_tolerance'] > 0.0 else 1.0e-3 * wl_min
+    grid = []
+    for priority, w in sorted(candidates):
+        if (len(grid) == 0 or np.min(np.abs(np.array(grid) - w)) > tolerance):
+            grid.append(w)
+    # The wavelengths as they are written (write_output_file()), so that the
+    # values match the written wavelengths.
+    grid = np.array(sorted(set(float("{0:.9E}".format(w)) for w in grid)))
+    infos = []
+    for name, t, s in zip(config['input_files'], tables, selections):
+        reason = np.full(len(grid), REASON_OTHER, dtype=int)
+        for k, r in zip(s['indices'], s['reasons']):
+            pos = int(np.argmin(np.abs(grid - t['wl'][k])))
+            if (abs(grid[pos] - t['wl'][k]) <= tolerance):
+                reason[pos] = max(reason[pos], r)
+        tol_parts = []
+        for y in (t['reps'], t['ieps']):
+            window = (t['wl'] >= grid[0]) & (t['wl'] <= grid[-1])
+            floor = config['floor'] * np.max(np.abs(y[window]))
+            tol_parts.append(np.where(window, np.maximum(config['threshold'] * np.abs(y), floor), 0.0))
+        infos.append({
+            'file_name': name,
+            'header': t['header'],
+            'wl_orig': t['wl'],
+            'reps_orig': t['reps'],
+            'ieps_orig': t['ieps'],
+            'num_window_data': s['num_window_data'],
+            'num_selected': len(s['indices']),
+            'wl_filtered': grid,
+            'reps_filtered': np.interp(grid, t['wl'], t['reps']),
+            'ieps_filtered': np.interp(grid, t['wl'], t['ieps']),
+            'reason': reason,
+            'tol_reps': tol_parts[0],
+            'tol_ieps': tol_parts[1]
+        })
+    return infos
+
+## \brief Largest distance between the input data and the linear interpolation of the filtered data.
+#
 #  This function returns a dictionary object to make a quick estimate of the quality
 #  of the chosen filter. The diagnostic is the maximum absolute offset between the
-#  distribution of the input data and a segmented linear interpolation touching all
-#  the filtered data.
+#  tabulated data in the filtered range and a segmented linear interpolation
+#  touching all the filtered data, and its ratio to the tolerance.
 #
-#  \param[in] scan_info: `dict` A dictionary containing the results of a file scan.
+#  \param[in] scan_info: `dict` A dictionary containing the results of a filtering
+#             (one element of the result of `filter_files()`).
 #  \returns result: `dict` A dictionary containing the wavelength of the maximum difference
-#           (`max_wavelength`), the value of the input data at that wavelength (`mav_value`),
-#           the value of the interpolated filtered functions at the same wavelength (`max_fitted`),
-#           the offset between interpolation and data (`max_difference`), and the set of values
-#           where the difference was observed (`differing_set`, being either REAL or IMAGINARY).
+#           in meters (`max_wavelength`), the value of the input data at that wavelength
+#           (`max_value`), the value of the interpolated filtered functions at the same
+#           wavelength (`max_fitted`), the offset between interpolation and data
+#           (`max_difference`), the largest ratio between offset and tolerance
+#           (`max_ratio`, at most 1 if every point is within the tolerance), and the
+#           part where the difference was observed (`differing_set`, "real" or
+#           "imaginary", empty if all the differences are 0).
 def get_max_distance(scan_info):
-    wl_orig = scan_info['wl_orig']
-    reps_orig = scan_info['reps_orig']
-    ieps_orig = scan_info['ieps_orig']
-    wl_filtered = scan_info['wl_filtered']
-    reps_filtered = scan_info['reps_filtered']
-    ieps_filtered = scan_info['ieps_filtered']
-    max_difference = 0.0
-    max_fitted = 0.0
-    max_value = 0.0
-    max_wavelength = 0.0
-    differing_set = ""
-    filtered_index = 1
-    for i in range(len(wl_orig)):
-        wl = wl_orig[i]
-        if (wl <= wl_filtered[0]):
-            continue
-        if (wl < wl_filtered[filtered_index]):
-            dx = wl - wl_filtered[filtered_index - 1]
-            dry = reps_filtered[filtered_index] - reps_filtered[filtered_index - 1]
-            diy = ieps_filtered[filtered_index] - ieps_filtered[filtered_index - 1]
-            dwl = wl_filtered[filtered_index] - wl_filtered[filtered_index - 1]
-            rp = reps_filtered[filtered_index - 1] + dry * dx / dwl
-            ip = ieps_filtered[filtered_index - 1] + diy * dx / dwl
-            rdiff = rp - reps_orig[i]
-            idiff = ip - ieps_orig[i]
-            if (rdiff < 0.0):
-                rdiff *= -1.0
-            if (idiff < 0.0):
-                idiff *= -1.0
-            if (rdiff > max_difference):
-                max_difference = rdiff
-                max_fitted = rp
-                max_value = reps_orig[i]
-                max_wavelength = wl
-                differing_set = "real"
-            if (idiff > max_difference):
-                max_difference = idiff
-                max_fitted = ip
-                max_value = ieps_orig[i]
-                max_wavelength = wl
-                differing_set = "imaginary"
-        else:
-            filtered_index += 1
-            if (filtered_index == len(wl_filtered)):
-                break # for i
-        # end of wl step check
+    wl = scan_info['wl_orig']
+    window = (wl >= scan_info['wl_filtered'][0]) & (wl <= scan_info['wl_filtered'][-1])
     result = {
-        'max_wavelength': max_wavelength,
-        'max_difference': max_difference,
-        'max_fitted': max_fitted,
-        'max_value': max_value,
-        'differing_set': differing_set
+        'max_wavelength': 0.0,
+        'max_difference': 0.0,
+        'max_fitted': 0.0,
+        'max_value': 0.0,
+        'max_ratio': 0.0,
+        'differing_set': ""
     }
+    for name, orig, filtered, tol in (
+            ("real", scan_info['reps_orig'], scan_info['reps_filtered'], scan_info['tol_reps']),
+            ("imaginary", scan_info['ieps_orig'], scan_info['ieps_filtered'], scan_info['tol_ieps'])):
+        fitted = np.interp(wl[window], scan_info['wl_filtered'], filtered)
+        diff = np.abs(fitted - orig[window])
+        if (len(diff) == 0):
+            continue
+        k = int(np.argmax(diff))
+        if (diff[k] > result['max_difference']):
+            result['max_difference'] = float(diff[k])
+            result['max_wavelength'] = float(wl[window][k])
+            result['max_fitted'] = float(fitted[k])
+            result['max_value'] = float(orig[window][k])
+            result['differing_set'] = name
+        with np.errstate(divide='ignore', invalid='ignore'):
+            ratio = np.where(tol[window] > 0.0, diff / tol[window], np.where(diff > 0.0, np.inf, 0.0))
+        result['max_ratio'] = max(result['max_ratio'], float(np.max(ratio)))
     return result
 
 ## \brief Parse the command line arguments.
 #
 #  The script behaviour can be modified through a set of optional arguments.
 #  The purpose of this function is to parse the command line in search for
-#  such arguments and prepare the execution accordingly.
+#  such arguments and prepare the execution accordingly. The options with a
+#  value accept both `--option=VALUE` and `--option VALUE`, and their names
+#  both '-' and '_' (e.g. `--wl-start` and `--wl_start`).
 #
+#  \param[in] args: `list(str)` The command line arguments, without the script name.
 #  \returns config: `dict` A dictionary containing the script configuration.
-def parse_arguments():
+#  \throws FilterError With exit code 2 for an invalid command line.
+def parse_arguments(args):
     config = {
-        'input_files': '',
-        'output_files': '',
+        'input_files': [],
+        'output_files': [],
         'help_mode': False,
         'version_mode': False,
         'force_peaks': True,
         'make_plots': allow_plots,
-        'step': 5.0e-8,
-        'threshold': 0.1,
+        'step': 0.0,
+        'rel_step': 0.05,
+        'threshold': 0.01,
+        'floor': 1.0e-3,
         'wl_start': 0.0,
         'wl_end': 0.0,
         'wl_tolerance': 0.0,
         'wl_units': 'micrometers'
     }
-    skip_arg = False
-    dict_key = ''
-    for arg in argv[1:]:
-        if (skip_arg):
-            if (dict_key != ''):
-                config[dict_key] = arg
-                dict_key = ''
-                skip_arg = False
-                continue
-        if (arg.startswith("--help")):
-            config['help_mode'] = True
-        elif (arg.startswith("--version")):
-            config['version_mode'] = True
-        elif (arg.startswith("--no-peaks")):
-            config['force_peaks'] = False
-        elif (arg.startswith("--no-plots")):
-            config['make_plots'] = False
-        elif (arg.startswith("--in")):
-            dict_key = 'input_files'
-            skip_arg = True
-        elif (arg.startswith("--out")):
-            dict_key = 'output_files'
-            skip_arg = True
-        elif (arg.startswith("--step=")):
-            split_arg = arg.split('=')
-            config['step'] = float(split_arg[1])
-        elif (arg.startswith("--threshold=")):
-            split_arg = arg.split('=')
-            config['threshold'] = float(split_arg[1])
-        elif (arg.startswith("--wl-start=")):
-            split_arg = arg.split('=')
-            config['wl_start'] = float(split_arg[1])
-        elif (arg.startswith("--wl-stop=")):
-            split_arg = arg.split('=')
-            config['wl_end'] = float(split_arg[1])
-        elif (arg.startswith("--wl-tol=")):
-            split_arg = arg.split('=')
-            config['wl_tolerance'] = float(split_arg[1])
-        elif (arg.startswith("--wl-units=")):
-            known_units = [
-                'nanometers', 'nm', 'micrometers', 'um', 'millimeters', 'mm',
-                'centimeters', 'cm', 'decimeters', 'dm', 'meters', 'm'
-            ]
-            split_arg = arg.split('=')
-            config['wl_units'] = split_arg[1]
-            if (config['wl_units'] not in known_units):
-                raise Exception("Unrecognized wavelength units %s!"%config['wl_units'])
-        else:
-            raise Exception("Unrecognized argument \"{0:s}\"!".format(arg))
-    # end for loop
-    if (config['output_files'] == ''):
-        split_in = config['input_files'].split(',')
-        for name_in in split_in:
-            name_out = name_in.split('.')[0] + "_filtered.csv"
-            if (config['output_files'] == ''):
-                config['output_files'] = name_out
+    flags = {
+        '--help': 'help_mode', '--version': 'version_mode',
+        '--no-peaks': 'force_peaks', '--no-plots': 'make_plots'
+    }
+    valued = {
+        '--in': 'input_files', '--out': 'output_files', '--step': 'step',
+        '--rel-step': 'rel_step', '--threshold': 'threshold', '--floor': 'floor',
+        '--wl-start': 'wl_start', '--wl-stop': 'wl_end', '--wl-tol': 'wl_tolerance',
+        '--wl-units': 'wl_units'
+    }
+    output_given = False
+    a = 0
+    while (a < len(args)):
+        arg = args[a]
+        name, has_value, value = arg.partition('=')
+        name = '--' + name[2:].replace('_', '-') if name.startswith('--') else name
+        if (name in flags and not has_value):
+            key = flags[name]
+            config[key] = (key in ('help_mode', 'version_mode'))
+        elif (name in valued):
+            if (not has_value):
+                a += 1
+                if (a == len(args)):
+                    raise FilterError("option {0:s} needs a value.".format(name), 2)
+                value = args[a]
+            key = valued[name]
+            if (key in ('input_files', 'output_files')):
+                config[key] = [item for item in value.split(',') if item != ""]
+                output_given = output_given or key == 'output_files'
+            elif (key == 'wl_units'):
+                if (value not in WL_FACTORS):
+                    raise FilterError("unrecognized wavelength units \"{0:s}\".".format(value), 2)
+                config[key] = value
             else:
-                config['output_files'] += ",{0:s}".format(name_out)
-    else:
-        split_in = config['input_files'].split(',')
-        split_out = config['output_files'].split(',')
-        if (len(split_in) != len(split_out)):
-            raise Exception("Output list does not match input!")
-        for ni in range(len(split_in)):
-            input_name = split_in[ni]
-            output_name = split_out[ni]
-            if (input_name == output_name):
-                raise Exception("No input file overwriting allowed!")
+                try:
+                    config[key] = float(value)
+                except ValueError:
+                    raise FilterError("option {0:s} needs a number, not \"{1:s}\".".format(name, value), 2)
+                if (config[key] < 0.0):
+                    raise FilterError("option {0:s} cannot be negative.".format(name), 2)
+        else:
+            raise FilterError("unrecognized argument \"{0:s}\" (see --help).".format(arg), 2)
+        a += 1
+    if (config['help_mode'] or config['version_mode']):
+        return config
+    if (not output_given):
+        for name_in in config['input_files']:
+            stem = name_in.rsplit('.', 1)[0] if '.' in name_in.split('/')[-1] else name_in
+            config['output_files'].append(stem + "_filtered.csv")
+    elif (len(config['output_files']) != len(config['input_files'])):
+        raise FilterError("the output list (--out) does not match the input list (--in).", 2)
+    for name_in, name_out in zip(config['input_files'], config['output_files']):
+        if (name_in == name_out):
+            raise FilterError("the output file {0:s} would overwrite its input.".format(name_out), 2)
+    if (len(set(config['output_files'])) != len(config['output_files'])):
+        raise FilterError("the output files (--out) must be different.", 2)
+    if (config['threshold'] <= 0.0 and config['floor'] <= 0.0):
+        raise FilterError("the tolerance is 0: set --threshold or --floor.", 2)
     return config
 
 ## \brief Make a quick-look plot with MATPLOTLIB.
 #
-#  \param[in] scan_infos: `list` A list of dictionaries with the scanned data file.
+#  \param[in] scan_infos: `list` A list of dictionaries with the filtered tables.
 #  \param[in] wl_units: `string` The name of the units for the wavelength scale.
 def plot_data(scan_infos, wl_units):
-    cname_array = [
-        'red',
-        'blue',
-        'green',
-        'purple',
-        'orange',
-        'cyan',
-        'grey',
-        'black'
-    ]
-    # Plot making section
-    for i in range(len(scan_infos)):
-        scan_info = scan_infos[i]
-        wl_orig = scan_info['wl_orig']
-        reps_orig = scan_info['reps_orig']
-        ieps_orig = scan_info['ieps_orig']
-        wl_filtered = scan_info['wl_filtered']
-        reps_filtered = scan_info['reps_filtered']
-        ieps_filtered = scan_info['ieps_filtered']
+    cname_array = ['red', 'blue', 'green', 'purple', 'orange', 'cyan', 'grey', 'black']
+    factor = WL_FACTORS[wl_units]
+    for i, scan_info in enumerate(scan_infos):
+        label = scan_info['file_name'].split('/')[-1]
         rcname = cname_array[(2 * i) % 8]
         icname = cname_array[(2 * i + 1) % 8]
-        plt.plot(wl_orig, reps_orig, color=rcname, marker='', ls='-', label=r"Original $\mathfrak{Re}(\varepsilon)$")
-        plt.plot(wl_filtered, reps_filtered, color=rcname, marker='o', ls='', label=r"Filtered $\mathfrak{Re}(\varepsilon)$")
-        plt.plot(wl_orig, ieps_orig, color=icname, marker='', ls='--', label=r"Original $\mathfrak{Im}(\varepsilon)$")
-        plt.plot(wl_filtered, ieps_filtered, color=icname, marker='s', ls='', label=r"Filtered $\mathfrak{Im}(\varepsilon)$")
+        wl_orig = scan_info['wl_orig'] * factor
+        wl_filtered = scan_info['wl_filtered'] * factor
+        plt.plot(wl_orig, scan_info['reps_orig'], color=rcname, marker='', ls='-',
+                 label=label + r" $\mathfrak{Re}(\varepsilon)$")
+        plt.plot(wl_filtered, scan_info['reps_filtered'], color=rcname, marker='o', ls='', fillstyle='none')
+        plt.plot(wl_orig, scan_info['ieps_orig'], color=icname, marker='', ls='--',
+                 label=label + r" $\mathfrak{Im}(\varepsilon)$")
+        plt.plot(wl_filtered, scan_info['ieps_filtered'], color=icname, marker='s', ls='', fillstyle='none')
+    plt.xscale('log')
     plt.xlabel("Wavelength ({0:s})".format(wl_units))
-    plt.ylabel(r"$\mathfrak{Re}(\varepsilon)$|$\mathfrak{Im}(\varepsilon)$")
+    plt.ylabel(r"$\mathfrak{Re}(\varepsilon)$, $\mathfrak{Im}(\varepsilon)$ (lines: data, markers: filtered)")
     plt.legend(loc="best")
     plt.show()
-    # end plot making section
 
 ## \brief Print a command-line help summary.
 def print_help():
@@ -343,354 +579,83 @@ def print_help():
     print("      #                                             #                 ")
     print("      ###############################################                 ")
     print("                                                                      ")
-    print("Filter the optical functions for a model material.                    ")
+    print("Select the wavelengths of tables of dielectric constants.             ")
     print("                                                                      ")
     print("Usage: \"./filter_constants.py --in INPUT [options]\"                 ")
     print("                                                                      ")
+    print("Input files: lines \"wavelength in meters,Re(eps),Im(eps)\", with     ")
+    print("strictly increasing wavelengths; lines starting with '#' are a header.")
+    print("The selected points are tabulated points: the first and the last of  ")
+    print("the window, the significant maxima and minima, and enough points for  ")
+    print("the linear interpolation to reproduce all the data within the         ")
+    print("tolerance and for the spacing not to exceed the regular step. With    ")
+    print("several files, the window is the range that all of them cover, and   ")
+    print("all the outputs share one grid (the union of the selections), with   ")
+    print("the values interpolated from the original data.                       ")
+    print("                                                                      ")
     print("Valid options are:                                                    ")
-    print("--in                  Comma separated list of input files (mandatory).")
-    print("--out                 Comma separated list of output files (optional, ")
-    print("                      but, if given, must be as many as for --in).    ")
+    print("--in FILES            Comma separated list of input files (mandatory).")
+    print("--out FILES           Comma separated list of output files (optional, ")
+    print("                      but, if given, must be as many as for --in;     ")
+    print("                      default: INPUT_filtered.csv).                   ")
     print("--help                Print this help and exit.                       ")
-    print("--no-peaks            Disable mandatory extraction of peaks (default  ")
-    print("                      is enabling peaks).                             ")
+    print("--no-peaks            Do not force the maxima and minima of the real  ")
+    print("                      and imaginary parts (default is forcing them).  ")
     print("--no-plots            Disable plotting the solution with MATPLOTLIB   ")
     print("                      (default is enable plots).                      ")
-    print("--step=VALUE          Regular step in meters to sample flat regions   ")
-    print("                      of the functions (use <= 0 to disable; default  ")
-    print("                      is 5e-8).                                       ")
-    print("--threshold=VALUE     Relative tolerance threshold to pick a point in ")
-    print("                      the filtering process (optional, default is     ")
-    print("                      0.1).                                           ")
-    print("--wl_start=VALUE      Starting wavelength in meters for the filtering ")
+    print("--threshold=VALUE     Relative tolerance of the linear interpolation  ")
+    print("                      between the selected points (default is 0.01).  ")
+    print("--floor=VALUE         Smallest tolerance, as a fraction of the largest")
+    print("                      absolute value of each part in the window, for  ")
+    print("                      values close to 0 (default is 0.001).           ")
+    print("--step=VALUE          Largest spacing in meters between selected      ")
+    print("                      points, where the data allow it (use 0 to       ")
+    print("                      disable; default is 0).                         ")
+    print("--rel-step=VALUE      Largest spacing between selected points, as a   ")
+    print("                      fraction of the wavelength (use 0 to disable;   ")
+    print("                      default is 0.05). With --step too, the smaller  ")
+    print("                      spacing applies.                                ")
+    print("--wl-start=VALUE      Starting wavelength in meters for the filtering ")
     print("                      window.                                         ")
-    print("--wl_stop=VALUE       Ending wavelength in meters for the filtering   ")
+    print("--wl-stop=VALUE       Ending wavelength in meters for the filtering   ")
     print("                      window.                                         ")
-    print("--wl_tol=VALUE        Minimum separation to consider two wavelength   ")
-    print("                      values as distinct in multiple files (default is")
-    print("                      0.001 times the shortest wavelength).")
-    print("--wl_units=UNITS      Name of the wavelength units ONLY FOR PLOTTING  ")
-    print("                      PURPOSES (data must be always in meters, only   ")
-    print("                      MATPLOTLIB uses this setting for formatting).   ")
+    print("--wl-tol=VALUE        Minimum separation in meters to consider two    ")
+    print("                      wavelength values as distinct in multiple files ")
+    print("                      (default is 0.001 times the shortest wavelength ")
+    print("                      of the window).                                 ")
+    print("--wl-units=UNITS      Units of the wavelengths in the plots and in the")
+    print("                      messages (nm, um, mm, cm, dm, m or their names; ")
+    print("                      default is micrometers). The files are always   ")
+    print("                      in meters.                                      ")
     print("--version             Print script version and exit.                  ")
     print("                                                                      ")
 
-## \brief Filter a single file based on the configuration options.
-#
-#  Perform filtering of a single file based on custom thresholda and step
-#  configurations. The filtered data are written to a CSV file, then a
-#  diagnostic log is printed to terminal. Optionally the filter selection
-#  is shown as a plot, if MATPLOTLIB is available on the system.
-#
-#  \param[in] config: `dict` A dictionary containing the script configuration.
-#  \param[in] file_name: `string` The name of the single input file.
-#  \return result: `dict` A dictionary containing the results of the scan,
-#          including "exit_code" (`int`, 0 if succesful), "wl_orig" (`array-like`,
-#          the original wavelength scale), "reps_orig" (`array-like`, the original
-#          real parts of the dielectric functions), "ieps_orig" (`array-like`, the
-#          original imaginary parts of the dielectric functions), "wl_filtered"
-#          (`array-like`, the filtered wavelength scale), "reps_filtered"
-#          (`array-like`, the filtered real parts of the dielectric functions),
-#          "ieps_filtered" (`array-like`, the filtered imaginary parts of the
-#          dielectric functions), and "reason" (`array-like`, containing a code
-#          to track whether a point was collected for step reasons [1], for
-#          threshold filter [2], or for being a peak point [3]).
-def scan_single_file(config, file_name):
-    result = {
-        'exit_code': -1,
-        'header': "",
-        'num_read_lines': 0,
-        'num_orig_data': 0,
-        'num_filtered_data': 0,
-        'wl_orig': [],
-        'reps_orig': [],
-        'ieps_orig': [],
-        'wl_filtered': [],
-        'reps_filtered': [],
-        'ieps_filtered': [],
-        'reason': []
-    }
-    try:
-        input_file = open(file_name, 'r')
-        file_line = input_file.readline()
-        num_read_lines = 1
-        num_orig_data = 0
-        num_filtered_data = 0
-        wl_factor = 1.0e6
-        wl_units = config['wl_units']
-        if (wl_units in ["nanometers", "nm"]):
-            wl_factor = 1.0e9
-        elif (wl_units in ["millimeters", "mm"]):
-            wl_factor = 1.0e3
-        elif (wl_units in ["centimeters", "cm"]):
-            wl_factor = 1.0e2
-        elif (wl_units in ["decimeters", "dm"]):
-            wl_factor = 1.0e1
-        elif (wl_units in ["meters", "m"]):
-            wl_factor = 1.0
-        wl_orig = result['wl_orig']
-        reps_orig = result['reps_orig']
-        ieps_orig = result['ieps_orig']
-        wl_filtered = result['wl_filtered']
-        reps_filtered = result['reps_filtered']
-        ieps_filtered = result['ieps_filtered']
-        reason = result['reason']
-        step = config['step']
-        threshold = config['threshold']
-        wl0 = 0.0
-        wl1 = 0.0
-        reps0 = 0.0
-        reps1 = 0.0
-        ieps0 = 0.0
-        ieps1 = 0.0
-        last_dreps = 0.0
-        last_dieps = 0.0
-        can_write = True
-        while (file_line != ""):
-            if (file_line.startswith('#')):
-                result['header'] += file_line
-                file_line = input_file.readline()
-                num_read_lines += 1
-                continue
-            split_line = file_line.split(',')
-            if (len(split_line) == 3):
-                # parse the line
-                if (wl0 == 0.0):
-                    # always parse the first data line
-                    wl0 = float(split_line[0])
-                    reps0 = float(split_line[1])
-                    ieps0 = float(split_line[2])
-                    wl_orig.append(wl0 * wl_factor)
-                    reps_orig.append(reps0)
-                    ieps_orig.append(ieps0)
-                    num_orig_data += 1
-                    if (wl0 >= config['wl_start']):
-                        wl_filtered.append(wl0 * wl_factor)
-                        reps_filtered.append(reps0)
-                        ieps_filtered.append(ieps0)
-                        reason.append(3)
-                        num_filtered_data += 1
-                else:
-                    can_write = True
-                    wl1 = float(split_line[0])
-                    reps1 = float(split_line[1])
-                    ieps1 = float(split_line[2])
-                    dreps = reps1 - reps0
-                    dieps = ieps1 - ieps0
-                    wl_orig.append(wl1 * wl_factor)
-                    reps_orig.append(reps1)
-                    ieps_orig.append(ieps1)
-                    num_orig_data += 1
-                    if (wl1 < config['wl_start']):
-                        num_read_lines += 1
-                        file_line = input_file.readline()
-                        continue # while loop
-                    if (config['wl_end'] > config['wl_start'] and wl1 > config['wl_end']):
-                        break # while loop
-                    if (step > 0.0):
-                        if (wl1 - wl0 >= step):
-                            # compute the values at step location with linear interpolation
-                            wl = wl0 + step
-                            x0 = wl_orig[-2] / wl_factor if len(wl_orig) > 1 else wl0
-                            x1 = wl_orig[-1] / wl_factor if len(wl_orig) > 1 else wl1
-                            dx = wl - x0
-                            ry0 = reps_orig[-2] if len(reps_orig) > 1 else reps0
-                            ry1 = reps_orig[-1] if len(reps_orig) > 1 else reps1
-                            dry = ry1 - ry0
-                            iy0 = ieps_orig[-2] if len(ieps_orig) > 1 else ieps0
-                            iy1 = ieps_orig[-1] if len(ieps_orig) > 1 else ieps1
-                            diy = iy1 - iy0
-                            reps = ry0 + dry * dx / (x1 - x0)
-                            ieps = iy0 + diy * dx / (x1 - x0)
-                            # write a line if step is enabled and satisfied
-                            wl_filtered.append(wl * wl_factor)
-                            reps_filtered.append(reps)
-                            ieps_filtered.append(ieps)
-                            reason.append(1)
-                            num_filtered_data += 1
-                            can_write = False
-                            wl0 = wl
-                            reps0 = reps
-                            ieps0 = ieps
-                    # end of step > 0.0 check
-                    if (config['force_peaks']):
-                        rpeak = (dreps * last_dreps < 0.0)
-                        ipeak = (dieps * last_dieps < 0.0)
-                        if ((rpeak or ipeak) and can_write):
-                            # write a line if peaks are enabled and satisfied
-                            can_write = False
-                            wl_filtered.append(wl1 * wl_factor)
-                            reps_filtered.append(reps1)
-                            ieps_filtered.append(ieps1)
-                            reason.append(3)
-                            num_filtered_data += 1
-                            wl0 = wl1
-                            reps0 = reps1
-                            ieps0 = ieps1
-                    # end of force_peaks check
-                    last_dreps = dreps
-                    last_dieps = dieps
-                    if (reps0 != 0.0):
-                        rel_dreps = (reps0 + dreps) / reps0 if dreps > 0.0 else (reps0 - dreps) / reps0
-                        if (rel_dreps < 0.0):
-                            rel_dreps *= -1.0
-                        if ((rel_dreps > 1.0 + threshold or rel_dreps < 1.0 - threshold) and can_write):
-                            # write a line if tolerance is violated
-                            can_write = False
-                            wl_filtered.append(wl1 * wl_factor)
-                            reps_filtered.append(reps1)
-                            ieps_filtered.append(ieps1)
-                            reason.append(2)
-                            num_filtered_data += 1
-                            wl0 = wl1
-                            reps0 = reps1
-                            ieps0 = ieps1
-                    # end of reps0 != 0.0 check
-                    if (ieps0 != 0.0):
-                        rel_dieps = (ieps0 + dieps) / ieps0 if dieps > 0.0 else (ieps0 - dieps) / ieps0
-                        if (rel_dieps < 0.0):
-                            rel_dieps *= -1.0
-                        if ((rel_dieps > 1.0 + threshold or rel_dieps < 1.0 - threshold) and can_write):
-                            # write a line if tolerance is violated
-                            can_write = False
-                            wl_filtered.append(wl1 * wl_factor)
-                            reps_filtered.append(reps1)
-                            ieps_filtered.append(ieps1)
-                            reason.append(2)
-                            num_filtered_data += 1
-                            wl0 = wl1
-                            reps0 = reps1
-                            ieps0 = ieps1
-                    # end of reps0 != 0.0 check
-                # end of wl0 == 0.0 check
-            else:
-                print("ERROR: invalid input file %s at line %d!"%(file_name, num_read_lines))
-                result['exit_code'] = 1
-                break # while loop
-            # end of len(split_line) check
-            file_line = input_file.readline()
-            num_read_lines += 1
-        # end of while loop
-        if (wl1 <= config['wl_end'] and can_write):
-            can_write = False
-            wl_filtered.append(wl1 * wl_factor)
-            reps_filtered.append(reps1)
-            ieps_filtered.append(ieps1)
-            reason.append(3)
-            num_filtered_data += 1
-        input_file.close()
-        if (result['exit_code'] < 0):
-            reason[-1] = 3
-            result['exit_code'] = 0
-            result['num_read_lines'] = num_read_lines
-            result['num_orig_data'] = num_orig_data
-            result['num_filtered_data'] = num_filtered_data
-    except FileNotFoundError as ex:
-        print("ERROR: file not found %s!"%config['input_files'])
-        result['exit_code'] = 1
-    return result
-
-## \brief Filter multiple files based on the configuration options.
-#
-#  A sequence of optical function data files is filtered according to the
-#  same samplig grid, resulting in a set of files ready for use in the same
-#  simulation.
-#
-#  \param[in] config: `dict` A dictionary containing the script configuration.
-#  \return aligned_infos: `list` A list of dictionaries containing the results
-#          of filtering aligned to a common scale.
-def match_multiple_files(config):
-    scan_infos = []
-    split_input = config['input_files'].split(',')
-    wl_factor = 1.0e6
-    wl_units = config['wl_units']
-    if (wl_units in ["nanometers", "nm"]):
-        wl_factor = 1.0e9
-    elif (wl_units in ["millimeters", "mm"]):
-        wl_factor = 1.0e3
-    elif (wl_units in ["centimeters", "cm"]):
-        wl_factor = 1.0e2
-    elif (wl_units in ["decimeters", "dm"]):
-        wl_factor = 1.0e1
-    elif (wl_units in ["meters", "m"]):
-        wl_factor = 1.0
-    for file_name in split_input:
-        scan_infos.append(scan_single_file(config, file_name))
-    # end scan_infos loop
-    # Find the global X range
-    x_min = min(np.min(s['wl_filtered']) for s in scan_infos)
-    x_max = max(np.max(s['wl_filtered']) for s in scan_infos)
-    tolerance = config['wl_tolerance'] if config['wl_tolerance'] != 0.0 else (1.0e-3 * x_min / wl_factor)
-    # Extract special points
-    special_ieps = []
-    for s in scan_infos:
-        x_arr = np.array(s['wl_filtered'])
-        info_arr = np.array(s['reason'])
-        special_ieps.extend(x_arr[info_arr > 1])
-    # Make a regular grid
-    num_regular_points = int((x_max - x_min) / (config['step'] * wl_factor))
-    regular_x = np.linspace(x_min, x_max, num_regular_points)
-    # Get a coarse global X vector
-    coarse_x = np.sort(np.unique(np.concatenate([regular_x, special_ieps])))
-    # Numerical tolerance filtering
-    mask = np.insert(np.diff(coarse_x) > tolerance, 0, True)
-    common_x = coarse_x[mask]
-    # Re-align each series on the common scale
-    aligned_infos = []
-    for s in scan_infos:
-        wl_old = np.array(s['wl_filtered'])
-        reps_old = np.array(s['reps_filtered'])
-        ieps_old = np.array(s['ieps_filtered'])
-        info_old = np.array(s['reason'])
-        
-        # Value interpolation on the new grid
-        reps_interp = np.interp(common_x, wl_old, reps_old)
-        ieps_interp = np.interp(common_x, wl_old, ieps_old)
-        
-        # Mapping of original INFO on the new scale
-        info_new = np.ones(len(common_x), dtype=int)
-        for x_val, info_val in zip(wl_old, info_old):
-            if info_val > 1:
-                # Find corresponding index in common_x
-                idx = np.argmin(np.abs(common_x - x_val))
-                if np.abs(common_x[idx] - x_val) <= tolerance:
-                    info_new[idx] = info_val
-        # end of x_val, info_val loop
-
-        aligned_infos.append({
-            'exit_code': 0,
-            'header': s['header'],
-            'num_read_lines': s['num_read_lines'],
-            'num_orig_data': s['num_orig_data'],
-            'num_filtered_data': s['num_filtered_data'],
-            'wl_orig': np.array(s['wl_orig']),
-            'reps_orig': np.array(s['reps_orig']),
-            'ieps_orig': np.array(s['ieps_orig']),
-            'wl_filtered': common_x,
-            'reps_filtered': reps_interp,
-            'ieps_filtered': ieps_interp,
-            'reason': info_new
-        })
-    # end of scan_infos loop
-    return aligned_infos
-
 ## \brief Write the filtered data to an output file.
 #
+#  The file starts with the header of the input file and a line with the
+#  filtering settings; the data lines have 10 significant digits, so that
+#  the wavelengths of the files written on one grid are equal.
+#
 #  \param[in] file_name: `string` The name of the file to be written.
-#  \param[in] scan_info: `dict` A dictionary with the scanned data file.
-#  \param[in] wl_factor: `float` Wavelength unit conversion to meters.
-def write_output_file(file_name, scan_info, wl_factor):
-    output_file = open(file_name, 'w')
-    output_file.write(scan_info['header'])
-    for i in range(len(scan_info['wl_filtered'])):
-        file_line = "{0:.5E},{1:.5E},{2:.5E}\n".format(
-            scan_info['wl_filtered'][i] / wl_factor,
-            scan_info['reps_filtered'][i],
-            scan_info['ieps_filtered'][i]
-        )
-        output_file.write(file_line)
-    output_file.close()
-    
-## \brief Exit code (0 for success).
-exit_code = main()
-exit(exit_code)
+#  \param[in] scan_info: `dict` A dictionary with the filtered table.
+#  \param[in] config: `dict` The script configuration.
+#  \throws FilterError If the file cannot be written.
+def write_output_file(file_name, scan_info, config):
+    try:
+        with open(file_name, 'w') as output_file:
+            output_file.write(scan_info['header'])
+            output_file.write(
+                "# Filtered by filter_constants.py v{0:s} from {1:s}: threshold={2:g}, floor={3:g}, step={4:g}, rel-step={5:g}{6:s}.\n".format(
+                    __version__, scan_info['file_name'].split('/')[-1], config['threshold'], config['floor'],
+                    config['step'], config['rel_step'], "" if config['force_peaks'] else ", no peaks"
+                )
+            )
+            for w, r, i in zip(scan_info['wl_filtered'], scan_info['reps_filtered'], scan_info['ieps_filtered']):
+                output_file.write("{0:.9E},{1:.9E},{2:.9E}\n".format(w, r, i))
+    except OSError as ex:
+        raise FilterError("cannot write {0:s} ({1:s}).".format(file_name, ex.strerror if ex.strerror else str(ex)))
+
+## \cond
+if __name__ == "__main__":
+    sys.exit(main())
+## \endcond

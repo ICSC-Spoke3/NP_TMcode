@@ -486,6 +486,22 @@ public:
    */   
   ClusterOutputInfo(const int skip_flag);
 
+  /*! \brief Check that the arrays of the output data fit the range of `int`.
+   *
+   * The sizes, indices and MPI transfers of the output data are counted
+   * with `int`: the largest array, 16 values for each direction, sphere type and scale, must not exceed `INT_MAX` values.
+   * The programs call it on MPI process 0 before the calculation, and the
+   * constructor calls it before allocating.
+   *
+   * \param[in] sc: `const ScattererConfiguration *` Pointer to a `ScattererConfiguration` instance.
+   * \param[in] gc: `const GeometryConfiguration *` Pointer to a `GeometryConfiguration` instance.
+   * \param xi_length: `int` Number of scales of the output block (optional, default is 0, meaning all).
+   * \throws ParseError If an array would exceed `INT_MAX` values (input data error).
+   */
+  static void check_size_limits(
+    const ScattererConfiguration *sc, const GeometryConfiguration *gc, int xi_length = 0
+  );
+
   /*! \brief Compute the memory requirements of an instance.
    *
    * Returns the number of bytes that the constructor with the same arguments
@@ -514,6 +530,16 @@ public:
    * \return result: `int` Exit code (0 if successful).
    */
   int insert(const ClusterOutputInfo &rhs);
+
+  /*! \brief Whether the results of a scale contain NaN or infinite values.
+   *
+   * Checks all the results of the scale held by this block (the values
+   * that depend on the scale, not those of the directions only).
+   *
+   * \param jxi: `int` The number of the scale (1 for the first scale of the calculation).
+   * \return nonfinite: `bool` True if a result of the scale is NaN or infinite.
+   */
+  bool has_nonfinite_results(int jxi) const;
 
   /*! \brief Write the output to a file.
    *
@@ -928,6 +954,22 @@ public:
    */   
   InclusionOutputInfo(const int skip_flag);
 
+  /*! \brief Check that the arrays of the output data fit the range of `int`.
+   *
+   * The sizes, indices and MPI transfers of the output data are counted
+   * with `int`: the largest array, 16 values for each direction and scale, must not exceed `INT_MAX` values.
+   * The programs call it on MPI process 0 before the calculation, and the
+   * constructor calls it before allocating.
+   *
+   * \param[in] sc: `const ScattererConfiguration *` Pointer to a `ScattererConfiguration` instance.
+   * \param[in] gc: `const GeometryConfiguration *` Pointer to a `GeometryConfiguration` instance.
+   * \param xi_length: `int` Number of scales of the output block (optional, default is 0, meaning all).
+   * \throws ParseError If an array would exceed `INT_MAX` values (input data error).
+   */
+  static void check_size_limits(
+    const ScattererConfiguration *sc, const GeometryConfiguration *gc, int xi_length = 0
+  );
+
   /*! \brief Compute the memory requirements of an instance.
    *
    * Returns the number of bytes that the constructor with the same arguments
@@ -956,6 +998,16 @@ public:
    * \return result: `int` Exit code (0 if successful).
    */
   int insert(const InclusionOutputInfo &rhs);
+
+  /*! \brief Whether the results of a scale contain NaN or infinite values.
+   *
+   * Checks all the results of the scale held by this block (the values
+   * that depend on the scale, not those of the directions only).
+   *
+   * \param jxi: `int` The number of the scale (1 for the first scale of the calculation).
+   * \return nonfinite: `bool` True if a result of the scale is NaN or infinite.
+   */
+  bool has_nonfinite_results(int jxi) const;
 
   /*! \brief Write the output to a file.
    *
@@ -1096,14 +1148,16 @@ public:
   int jwtm;
   //! \brief Number of sphere types.
   int configurations;
-  //! \brief Highest expansion order achieved in calculations.
-  int lcalc;
-  //! \brief Harmonic functions argument.
-  dcomplex arg;
   //! \brief Vector of scale (wavelength) indices.
   int *vec_jxi;
   //! \brief Vector of error severities (0 - success, 1 - DME).
   short *vec_ier;
+  //! \brief Vector of the error codes of DME (`JER`, 0 for the scales computed without errors).
+  short *vec_jer;
+  //! \brief Vector of the orders reached by the Bessel functions when DME failed (`LCALC`).
+  int *vec_lcalc;
+  //! \brief Vector of the arguments of the Bessel functions when DME failed (`ARG`).
+  dcomplex *vec_arg;
   //! \brief Vector of vacuum wave numbers.
   double *vec_vk;
   //! \brief Vector of computed scales.
@@ -1220,6 +1274,22 @@ public:
    */   
   SphereOutputInfo(const int skip_flag);
 
+  /*! \brief Check that the arrays of the output data fit the range of `int`.
+   *
+   * The sizes, indices and MPI transfers of the output data are counted
+   * with `int`: the largest array, 16 values for each sphere, direction and scale, must not exceed `INT_MAX` values.
+   * The programs call it on MPI process 0 before the calculation, and the
+   * constructor calls it before allocating.
+   *
+   * \param[in] sc: `const ScattererConfiguration *` Pointer to a `ScattererConfiguration` instance.
+   * \param[in] gc: `const GeometryConfiguration *` Pointer to a `GeometryConfiguration` instance.
+   * \param xi_length: `int` Number of scales of the output block (optional, default is 0, meaning all).
+   * \throws ParseError If an array would exceed `INT_MAX` values (input data error).
+   */
+  static void check_size_limits(
+    const ScattererConfiguration *sc, const GeometryConfiguration *gc, int xi_length = 0
+  );
+
   /*! \brief Compute the memory requirements of an instance.
    *
    * Returns the number of bytes that the constructor with the same arguments
@@ -1248,6 +1318,16 @@ public:
    * \return result: `int` Exit code (0 if successful).
    */
   int insert(const SphereOutputInfo &rhs);
+
+  /*! \brief Whether the results of a scale contain NaN or infinite values.
+   *
+   * Checks all the results of the scale held by this block (the values
+   * that depend on the scale, not those of the directions only).
+   *
+   * \param jxi: `int` The number of the scale (1 for the first scale of the calculation).
+   * \return nonfinite: `bool` True if a result of the scale is NaN or infinite.
+   */
+  bool has_nonfinite_results(int jxi) const;
 
   /*! \brief Write the output to a file.
    *
@@ -1352,6 +1432,7 @@ protected:
    *
    * \param output: `const string &` Path to the output to be written.
    * \return result: `int` Exit code (0 if successful).
+   * \throws OutputError If a file cannot be opened for writing.
    */
   int write_legacy(const std::string &output);
   

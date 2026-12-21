@@ -237,10 +237,6 @@ long MemoryDemand::host_bytes(bool main_process, int threads) const {
 }
 
 ResourceSurvey::ResourceSurvey(const mixMPI *mpidata, int device_count, int status) {
-#if defined(USE_TARGET_OFFLOAD) && defined(_OPENMP)
-  // Without MAGMA or cuBLAS, the GPUs are the OpenMP offload devices.
-  if (device_count == 0) device_count = omp_get_num_devices();
-#endif
   const int fields = 6;
   long local[fields];
   local[0] = mpidata->rank;
@@ -395,6 +391,43 @@ void check_devices(const ResourceSurvey& survey, short policy, Logger *logger) {
       "DEVICE_POLICY=USE_CPU_FALLBACK in the input to use the CPU"
     );
   }
+}
+
+void check_quad_precision(const ResourceSurvey& survey, bool requested, short policy, Logger *logger) {
+  if (!requested) return;
+#ifndef ENABLE_QUADS
+  (void)survey;
+  (void)policy;
+  (void)logger;
+  throw ParseError(
+    "USE_QUADRUPLE=1 needs a build with OpenMP offload, which this build does not have:"
+    " remove the option (or set USE_QUADRUPLE=0) to invert the matrices in double precision"
+  );
+#else
+  string problems;
+  int count = 0;
+  for (size_t p = 0; p < survey.device.size(); p++) {
+    if (survey.device[p] >= 0) continue;
+    if (count > 0) problems += "; ";
+    problems += (survey.device.size() > 1) ? "MPI process " + to_string(p) + " has no GPU" : "the program has no GPU";
+    count++;
+  }
+  if (count == 0) return;
+  if (policy == DEVICE_POLICY_USE_CPU_FALLBACK) {
+    if (logger != NULL) {
+      logger->log(
+	problems + " for the double-double inversion (USE_QUADRUPLE=1): inverting the matrices"
+	" in double precision on the CPU (DEVICE_POLICY=USE_CPU_FALLBACK).\n", LOG_WARN
+      );
+    }
+  } else {
+    throw DeviceError(
+      problems + " for the double-double inversion (USE_QUADRUPLE=1), which runs on GPUs only:"
+      " check the GPUs, or set DEVICE_POLICY=USE_CPU_FALLBACK in the input to invert the"
+      " matrices in double precision on the CPU"
+    );
+  }
+#endif // ENABLE_QUADS
 }
 
 void check_host_memory(long bytes, const std::string& what, double host_ram_gb, short policy, Logger *logger) {

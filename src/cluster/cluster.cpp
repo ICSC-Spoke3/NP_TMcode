@@ -118,10 +118,6 @@
 #include "../include/IterationData.h"
 #endif
 
-#ifndef INCLUDE_COMMONS_H_
-#include "../include/Commons.h"
-#endif
-
 #ifdef USE_MAGMA
 #ifndef INCLUDE_MAGMA_CALLS_H_
 #include "../include/magma_calls.h"
@@ -258,6 +254,17 @@ void cluster(const string& config_file, const string& data_file, const string& o
     "Proc-" + to_string(mpidata->rank) + " found " + to_string(device_count) + " "
     + gpu_runtime_name() + " devices.\n", LOG_DEBG
   );
+#elif defined(USE_TARGET_OFFLOAD) && defined(_OPENMP)
+  // Without MAGMA or cuBLAS, the GPUs are the devices of the OpenMP runtime.
+  // Only the double-double inversion (USE_QUADRUPLE=1) needs one here, and
+  // check_quad_precision() handles a process without it, so no GPU is not a
+  // device problem for check_devices().
+  device_count = omp_get_num_devices();
+  if (device_count < 0) device_count = 0;
+  logger->log(
+    "Proc-" + to_string(mpidata->rank) + " found " + to_string(device_count) + " OpenMP offload devices.\n",
+    LOG_DEBG
+  );
 #endif
 
   // Memory and GPUs of all the processes, measured before the calculation
@@ -271,6 +278,9 @@ void cluster(const string& config_file, const string& data_file, const string& o
     // Until the configuration is sent to the other MPI processes, they wait
     // for it: a problem found here is reported to them before stopping.
     bool setup_shared = false;
+    // Whether this run wrote the copies of the scatterer configuration,
+    // removed if the set-up fails (see remove_setup_outputs()).
+    bool setup_files_written = false;
     try {
 #ifdef USE_NVTX
     nvtxRangePush("Set up");
@@ -278,12 +288,13 @@ void cluster(const string& config_file, const string& data_file, const string& o
     //=======================
     // Initialise sconf from configuration file
     //=======================
-    logger->log("making legacy configuration...", LOG_INFO);
+    logger->log("making legacy configuration...\n", LOG_INFO);
     ScattererConfiguration *sconf = NULL;
     sconf = ScattererConfiguration::from_dedfb(config_file);
     sconf->write_formatted(output_path + "/c_OEDFB");
     sconf->write_binary(output_path + "/c_TEDF");
     sconf->write_binary(output_path + "/c_TEDF.hd5", "HDF5");
+    setup_files_written = true;
     // end scatterer initialisation
 
     //========================
@@ -291,25 +302,59 @@ void cluster(const string& config_file, const string& data_file, const string& o
     //========================
     GeometryConfiguration *gconf = NULL;
     gconf = GeometryConfiguration::from_legacy(data_file);
-    logger->log(" done.\n", LOG_INFO);
+    logger->log("legacy configuration done.\n", LOG_INFO);
     //end gconf initialisation
 
 #ifdef USE_NVTX
     nvtxRangePop();
 #endif
+    // Scales whose calculation failed, or whose results contain NaN or
+    // infinite values, in all the processes: the run stops after writing
+    // the outputs if there are any.
+    int failed_scales = 0;
+    int nonfinite_scales = 0;
+    int number_of_scales = sconf->number_of_scales;
     int s_nsph = sconf->number_of_spheres;
     int nsph = gconf->number_of_spheres;
     // Sanity check on number of sphere consistency, should always be verified
     if (s_nsph == nsph) {
+      // The checks of model_maker.py on the input files (the overlaps are
+      // tested below).
+      check_model(sconf, gconf, false, logger);
+      // The output arrays must fit the range of int (see check_size_limits()).
+      ClusterOutputInfo::check_size_limits(sconf, gconf);
+      // A centre at a tiny distance from the origin: warn, and go on.
+      for (const string& warning : check_tiny_distances(sconf, gconf)) {
+	logger->log(warning + "\n", LOG_WARN);
+      }
       message = (gconf->offload_flag) ?
 	"target offload is enabled.\n" :
 	"target offload is disabled.\n";
       logger->log(message);
+#if defined(USE_TARGET_OFFLOAD) && defined(USE_MAGMA)
+      // The offload pipeline inverts the matrices on the GPU only with LU or
+      // GESV (magma_zinvert_resident()): other algorithms fall back to LU,
+      // before the memory estimates and the broadcast of the configuration.
+      if (
+	  gconf->offload_flag && gconf->invert_mode != RuntimeSettings::INV_MODE_LU
+	  && gconf->invert_mode != RuntimeSettings::INV_MODE_GESV
+	  ) {
+	string requested = (gconf->invert_mode == RuntimeSettings::INV_MODE_RBT) ? "RBT" : "SVD";
+	logger->log(
+	  "INVERSION=" + requested + " is not available with USE_OFFLOAD=1 (only LU and GESV):"
+	  " using LU factorization instead.\n", LOG_WARN
+	);
+	gconf->set_invert_mode(RuntimeSettings::INV_MODE_LU);
+      }
+#endif
       char virtual_line[256];
       sprintf(virtual_line, "%.5lg m.\n", sconf->get_particle_radius(gconf));
       message = "particle radius is " + (string)virtual_line;
       logger->log(message);
-      if (gconf->invert_mode == RuntimeSettings::INV_MODE_LU) {
+      // With USE_QUADRUPLE=1 the inversion mode is not used (see below).
+      if (gconf->quad_precision_flag) {
+	// Reported with the resource checks.
+      } else if (gconf->invert_mode == RuntimeSettings::INV_MODE_LU) {
 	message = "using LU factorization for inversion.\n";
 	logger->log(message);
       } else if(gconf->invert_mode == RuntimeSettings::INV_MODE_GESV) {
@@ -348,8 +393,7 @@ void cluster(const string& config_file, const string& data_file, const string& o
 	    message = (string)virtual_line;
 	    logger->log(message);
 	    if (tolerance == 0.0 || overlap > tolerance) {
-	      message = "[ERROR] sphere overlap above tolerance limit!\n";
-	      logger->err(message);
+	      message = "sphere overlap above the tolerance limit";
 	      throw(UnrecognizedConfigurationException(message));
 	    } // tolerance == 0 || overlap > tolerance
 	  } // ovelrap > 0
@@ -379,7 +423,9 @@ void cluster(const string& config_file, const string& data_file, const string& o
       const long output_size_bytes = ClusterOutputInfo::get_size(sconf, gconf);
       const long scale_output_bytes = ClusterOutputInfo::get_size(sconf, gconf, 1, 1);
       // With the CPU fall-back, a thread may invert its matrix on the CPU.
-      long workspace_bytes = get_inversion_workspace(matrix_order, gconf->invert_mode, gconf->refine_flag);
+      // USE_QUADRUPLE=1 inverts on the GPU in double-double precision.
+      const bool use_quad = gconf->quad_precision_flag;
+      long workspace_bytes = get_inversion_workspace(matrix_order, gconf->invert_mode, gconf->refine_flag, true, use_quad);
       if (gconf->device_policy == DEVICE_POLICY_USE_CPU_FALLBACK) {
 	const long cpu_workspace = get_inversion_workspace(matrix_order, gconf->invert_mode, gconf->refine_flag, false);
 	if (cpu_workspace > workspace_bytes) workspace_bytes = cpu_workspace;
@@ -411,6 +457,13 @@ void cluster(const string& config_file, const string& data_file, const string& o
       // GPUs that are missing or failed: stop, or use the CPU (see resources.h).
       check_devices(survey, gconf->device_policy, logger);
       check_inversion_mode(gconf->invert_mode);
+      if (use_quad) {
+	logger->log(
+	  "the matrices are inverted on the GPU in double-double precision (USE_QUADRUPLE=1):"
+	  " the inversion mode and the refinement setting are not used.\n"
+	);
+      }
+      check_quad_precision(survey, use_quad, gconf->device_policy, logger);
       // Needs of all the processes, against the memory of their nodes and
       // GPUs (see resources.h). With MAGMA or cuBLAS, each thread inverts its
       // matrix on the GPU of its process (get_device_inversion_size(): the
@@ -420,11 +473,10 @@ void cluster(const string& config_file, const string& data_file, const string& o
       demand.full_output = output_size_bytes;
       demand.scale_output = scale_output_bytes;
       demand.per_thread = cid_size_bytes + workspace_bytes;
-      demand.device_per_thread = (device_count > 0 || gconf->offload_flag) ?
-	get_device_inversion_size(matrix_order, gconf->invert_mode, gconf->refine_flag) : 0;
+      demand.device_per_thread = (device_count > 0 || gconf->offload_flag || use_quad) ?
+	get_device_inversion_size(matrix_order, gconf->invert_mode, gconf->refine_flag, use_quad) : 0;
       check_memory(survey, demand, gconf->host_ram_gb, gconf->gpu_ram_gb, gconf->memory_policy, logger);
       ScatteringAngles *p_scattering_angles = new ScatteringAngles(gconf);
-      double wp = sconf->wp;
       // ClusterOutputInfo : Thread 0 of MPI process 0 allocates the memory to
       // store all the results.
       ClusterOutputInfo *p_output = new ClusterOutputInfo(sconf, gconf, mpidata);
@@ -439,10 +491,11 @@ void cluster(const string& config_file, const string& data_file, const string& o
 
       str(sconf->_rcf, cid->c1);
       thdps(cid->c1->lm, cid->zpv);
-      double exdc = sconf->exdc;
-      double exri = sqrt(exdc);
 
       // Create empty virtual binary file
+      // With USE_QUADRUPLE=1, the matrices are inverted with OpenMP offload
+      // (or on the CPU by the fall-back, with LAPACK or lucin()).
+      if (!gconf->quad_precision_flag) {
 #ifdef USE_MAGMA
       logger->log("using MAGMA calls.\n", LOG_INFO);
 #elif defined USE_CUBLAS
@@ -451,23 +504,21 @@ void cluster(const string& config_file, const string& data_file, const string& o
       logger->log("using LAPACK calls.\n", LOG_INFO);
 #else
       logger->log("using fall-back lucin() calls.\n", LOG_INFO);
+      if (gconf->refine_flag) {
+	// lucin() has no iterative refinement: the inverses are used as they are.
+	logger->log(
+	  "lucin() has no iterative refinement: USE_REFINEMENT=1 is ignored (build with "
+	  "LAPACK, MAGMA or cuBLAS to refine the inverses).\n", LOG_WARN
+	);
+      }
 #endif
-      int iavm = gconf->iavm;
-      int isam = gconf->isam;
-      int inpol = gconf->in_pol;
-      int nxi = sconf->number_of_scales;
-      int nth = p_scattering_angles->nth;
-      int nths = p_scattering_angles->nths;
-      int nph = p_scattering_angles->nph;
-      int nphs = p_scattering_angles->nphs;
+      }
 
       if (sconf->idfc < 0) {
 	cid->vk = cid->xip * cid->wn;
 	p_output->vec_vk[0] = cid->vk;
       }
 
-      int jxi488;
-      int jer = 0;
 
       share_setup_status(mpidata, 0);
 
@@ -480,13 +531,12 @@ void cluster(const string& config_file, const string& data_file, const string& o
 	sconf->mpibcast(mpidata);	    
 	cid->mpibcast(mpidata);
 	p_scattering_angles->mpibcast(mpidata);
-	int send_barrier = MPI_Barrier(MPI_COMM_WORLD);
+	MPI_Barrier(MPI_COMM_WORLD);
       }
 #endif
       // Create this variable and initialise it with a default here, so that it is defined anyway, with or without OpenMP support enabled
       int ompnumthreads = 1;
       // this is for MPI process 0 (or even if we are not using MPI at all)
-      int myjxi488startoffset = 0;
       int myMPIstride = ompnumthreads;
       int myMPIblock = ompnumthreads;
       // Define here shared arrays of virtual ascii and binary files, so that thread 0 will be able to access them all later
@@ -586,7 +636,14 @@ void cluster(const string& config_file, const string& data_file, const string& o
 		  p_output_2 = new ClusterOutputInfo(sconf, gconf, mpidata, myjxi488, 1);
 		  p_outarray[myompthread] = p_output_2;
 		}
-		int jer = cluster_jxi488_cycle(myjxi488, sconf, gconf, p_scattering_angles, cid_2, p_output_2, output_path, tmatrix);
+		// A failed scale is marked in the output; a scale with non-finite
+		// results is written, with a warning.
+		if (cluster_jxi488_cycle(myjxi488, sconf, gconf, p_scattering_angles, cid_2, p_output_2, output_path, tmatrix) != 0) {
+		  loop_errors.scale_failed();
+		} else if (p_output_2->has_nonfinite_results(myjxi488)) {
+		  loop_errors.scale_nonfinite();
+		  logger->log("scale " + to_string(myjxi488) + ": the results contain NaN or infinite values.\n", LOG_WARN);
+		}
 	      } else {
 		if (myompthread > 0) {
 		  // If there is no input for this thread, mark to skip.
@@ -640,7 +697,7 @@ void cluster(const string& config_file, const string& data_file, const string& o
 		// delete p_output;
 		
 		// get the data from process rr, creating a new virtual binary file
-		int test = MPI_Barrier(MPI_COMM_WORLD);
+		MPI_Barrier(MPI_COMM_WORLD);
 	      }
 	    }
 #endif
@@ -671,6 +728,10 @@ void cluster(const string& config_file, const string& data_file, const string& o
       delete p_scattering_angles;
       // Stop here if a thread of any process failed: no partial output files.
       loop_errors.rethrow(loop_status);
+      // The scales whose calculation failed are marked in the outputs; those
+      // with non-finite results are written with their values.
+      failed_scales = loop_errors.agree_failed_scales(mpidata);
+      nonfinite_scales = loop_errors.agree_nonfinite_scales(mpidata);
       // Only MPI process 0 writes the T-matrix (all the processes take part).
       TransitionMatrix::write_from_main_process(mpidata, tmatrix, output_path);
       delete tmatrix;
@@ -703,15 +764,22 @@ void cluster(const string& config_file, const string& data_file, const string& o
     time_logger->log(message);
     fclose(timing_file);
     delete time_logger;
+    // Stop, after writing the outputs, if the calculation of some scales
+    // failed or gave non-finite results.
+    ScaleLoopErrors::stop_on_failed_scales(failed_scales, nonfinite_scales, number_of_scales, mpidata);
     } catch (NptmError &ex) {
       if (!setup_shared) {
 	share_setup_status(mpidata, ex.exit_code());
 	ex.set_all_processes();
+	remove_setup_outputs(output_path, setup_files_written, timing_file, timing_name);
+	timing_file = NULL;
       }
       throw;
     } catch (const std::bad_alloc &ex) {
       if (!setup_shared) {
 	share_setup_status(mpidata, NPTM_EXIT_MEMORY);
+	remove_setup_outputs(output_path, setup_files_written, timing_file, timing_name);
+	timing_file = NULL;
 	MemoryError error(
 	  "a memory allocation failed while preparing the calculation: reduce the model "
 	  "size or the number of OpenMP threads, or use a node with more memory"
@@ -721,7 +789,11 @@ void cluster(const string& config_file, const string& data_file, const string& o
       }
       throw;
     } catch (const std::exception &ex) {
-      if (!setup_shared) share_setup_status(mpidata, NPTM_EXIT_INTERNAL);
+      if (!setup_shared) {
+	share_setup_status(mpidata, NPTM_EXIT_INTERNAL);
+	remove_setup_outputs(output_path, setup_files_written, timing_file, timing_name);
+	timing_file = NULL;
+      }
       throw;
     }
   } // end of instruction block for MPI process 0
@@ -738,7 +810,7 @@ void cluster(const string& config_file, const string& data_file, const string& o
     ScattererConfiguration *sconf = new ScattererConfiguration(mpidata);
     ClusterIterationData *cid = new ClusterIterationData(mpidata, device_count);
     ScatteringAngles *p_scattering_angles = new ScatteringAngles(mpidata);
-    int recv_barrier = MPI_Barrier(MPI_COMM_WORLD);
+    MPI_Barrier(MPI_COMM_WORLD);
 
     // Create this variable and initialise it with a default here, so that it is defined anyway, with or without OpenMP support enabled
     int ompnumthreads = 1;
@@ -750,7 +822,6 @@ void cluster(const string& config_file, const string& data_file, const string& o
     int loop_status = 0;
     int myjxi488startoffset;
     int myMPIstride = ompnumthreads;
-    int myMPIblock = ompnumthreads;
       
 #pragma omp parallel
     {
@@ -817,7 +888,14 @@ void cluster(const string& config_file, const string& data_file, const string& o
 		p_output_2 = new ClusterOutputInfo(sconf, gconf, mpidata, myjxi488, iterstodo);
 		p_outarray[0] = p_output_2;
 	      }
-	      int jer = cluster_jxi488_cycle(myjxi488, sconf, gconf, p_scattering_angles, cid_2, p_output_2, output_path, tmatrix);
+	      // A failed scale is marked in the output; a scale with non-finite
+	      // results is written, with a warning.
+	      if (cluster_jxi488_cycle(myjxi488, sconf, gconf, p_scattering_angles, cid_2, p_output_2, output_path, tmatrix) != 0) {
+	        loop_errors.scale_failed();
+	      } else if (p_output_2->has_nonfinite_results(myjxi488)) {
+	        loop_errors.scale_nonfinite();
+	        logger->log("scale " + to_string(myjxi488) + ": the results contain NaN or infinite values.\n", LOG_WARN);
+	      }
 	    } else {
 	      p_outarray[myompthread] = new ClusterOutputInfo(1);
 	    }
@@ -843,7 +921,7 @@ void cluster(const string& config_file, const string& data_file, const string& o
 	      delete p_outarray[0];
 	      p_outarray[0] = NULL;
 	    }
-	    int test = MPI_Barrier(MPI_COMM_WORLD);
+	    MPI_Barrier(MPI_COMM_WORLD);
 	  }
 	}
       } // ixi488: close strided loop running on MPI processes
@@ -863,6 +941,10 @@ void cluster(const string& config_file, const string& data_file, const string& o
     delete gconf;
     // Stop here if a thread of any process failed.
     loop_errors.rethrow(loop_status);
+    // The scales whose calculation failed or gave non-finite results:
+    // process 0 reports them.
+    int failed_scales = loop_errors.agree_failed_scales(mpidata);
+    int nonfinite_scales = loop_errors.agree_nonfinite_scales(mpidata);
     // Only MPI process 0 writes the T-matrix (all the processes take part).
     TransitionMatrix::write_from_main_process(mpidata, tmatrix, output_path);
     delete tmatrix;
@@ -874,6 +956,8 @@ void cluster(const string& config_file, const string& data_file, const string& o
     }
 #endif
 #ifdef MPI_VERSION
+    // Process 0 reports the scales whose calculation failed.
+    ScaleLoopErrors::stop_on_failed_scales(failed_scales, nonfinite_scales, 0, mpidata);
   }
 #endif
   delete logger;
@@ -913,6 +997,8 @@ int cluster_jxi488_cycle(
   const int ndirs = sa->nkks;
   int oindex = -1;
   int jindex = jxi488 - output->first_xi + 1;
+  // The scale number is also printed for a failed scale (vec_ier marks it).
+  output->vec_jxi[jindex - 1] = jxi488;
 
 #ifdef USE_NVTX
   nvtxRangePush("Prepare matrix calculation");
@@ -976,18 +1062,19 @@ int cluster_jxi488_cycle(
     }
   }
   int li = cid->c1->li;
-  int le = cid->c1->le;
   int lm = cid->c1->lm;
   np_int ndit = 2 * nsph * cid->c1->nlim;
   // End of dynamic order check
   hjv(exri, vkarg, jer, lcalc, cid->arg, cid->c1);
   if (jer != 0) {
+    // The loop on scales counts the failure and goes on (see ScaleLoopErrors).
     output->vec_ier[jindex - 1] = 1;
-    output->vec_jxi[jindex - 1] = -jxi488;
-    logger->log("Error in HJV for scale " + to_string(jxi488) + "!", LOG_ERRO);
+    logger->err(
+      "scale " + to_string(jxi488) + ": STOP IN HJV (error code " + to_string(jer)
+      + "), the scale is skipped.\n"
+    );
     delete logger;
     return jer;
-    // break; // rewrite this to go to the end of the function, to free locally allocated variables and return jer
   }
   last_configuration = 0;
   for (int i132 = 1; i132 <= nsph; i132++) {
@@ -1017,15 +1104,13 @@ int cluster_jxi488_cycle(
 	  );
       if (jer != 0) {
 	output->vec_ier[jindex - 1] = 2;
-	output->vec_jxi[jindex - 1] = -jxi488;
+	logger->err(
+	  "scale " + to_string(jxi488) + ": STOP IN DME (error code " + to_string(jer)
+	  + ", sphere " + to_string(i132) + "), the scale is skipped.\n"
+	);
+	delete logger;
 	return jer;
-	//break;
       }
-    }
-    if (jer != 0) {
-      output->vec_jxi[jindex - 1] = -jxi488;
-      return jer;
-      //break;
     }
   } // i132 loop
 #ifdef USE_NVTX
@@ -1047,8 +1132,10 @@ int cluster_jxi488_cycle(
     }
     delete outam0;
   }
-  // Without a GPU (proc_device < 0), the offload pipeline is not used.
-  if (rs.use_offload && cid->proc_device >= 0) {
+  // Without a GPU (proc_device < 0), the offload pipeline is not used, nor
+  // with USE_QUADRUPLE=1: invert_matrix() then inverts the matrix built on
+  // the host in double-double precision.
+  if (rs.use_offload && cid->proc_device >= 0 && !rs.use_quad_precision) {
     // whenever rs.use_offload == true, USE_TARGET_OFFLOAD is defined, but we
     // have to check for the compilation flag in order to avoid the compiler
     // to walk the code, if the offload library functions are not available
@@ -1063,9 +1150,6 @@ int cluster_jxi488_cycle(
     const int lmtpo = cid->c1->lmtpo;
     const int lmtpos = cid->c1->lmtpos;
     const int rsize = li * nsph;
-    const magma_int_t ndi = nsph * li * (li + 2);
-    const magma_int_t nlem = cid->c1->nlem;
-    const magma_int_t nlemt = nlem + nlem;
     magmaDoubleComplex* vec_am = (magmaDoubleComplex *)(cid->am[0]);
     magmaDoubleComplex *rmi = (magmaDoubleComplex *)(cid->c1->rmi[0]);
     magmaDoubleComplex *rei = (magmaDoubleComplex *)(cid->c1->rei[0]);
@@ -1098,12 +1182,7 @@ int cluster_jxi488_cycle(
       );
       gpu_failure = magma_zinvert_resident(vec_am, (magma_int_t)ndit, jer, queue, cid->proc_device, rs);
       magma_queue_sync(queue);
-      
-      if (jer != 0) {
-	sprintf(virtual_line, "matrix inversion returned code %d!\n", jer);
-	message = virtual_line;
-	logger->err(message);
-      }
+      // A non-zero jer (singular matrix) is reported below, with the scale.
     } // end of target data region
     magma_queue_destroy(queue);
     if (!gpu_failure.empty()) {
@@ -1190,10 +1269,13 @@ int cluster_jxi488_cycle(
     message = "matrix inversion for scale " + to_string(jxi488) + " took " + to_string(elapsed.count()) + "s.\n";
     logger->log(message);
     if (jer != 0) {
-      message = "matrix inversion ended with error code " + to_string(jer) + ".\n";
-      logger->err(message);
+      output->vec_ier[jindex - 1] = 3;
+      logger->err(
+	"scale " + to_string(jxi488) + ": the matrix inversion ended with error code "
+	+ to_string(jer) + " (singular matrix), the scale is skipped.\n"
+      );
+      delete logger;
       return jer;
-      // break; // jxi488 loop: goes to memory clean
     }
     ztm(cid->am, cid->c1);
     if (rs.debug_am) {
@@ -1415,8 +1497,6 @@ int cluster_jxi488_cycle(
 	      double qschum = imag(s0m) * csch;
 	      double pschum = real(s0m) * csch;
 	      double s0magm = cabs(s0m) * cs0;
-	      double rfinrm = real(cid->c1->fsacm[ilr210 - 1][ilr210 - 1]) / real(cid->c1->tfsas);
-	      double extcrm = imag(cid->c1->fsacm[ilr210 - 1][ilr210 - 1]) / imag(cid->c1->tfsas);
 	      // label 208
 	      if (ipol == -1) {
 		output->vec_scc1[jindex - 1] = scasm;
@@ -1534,10 +1614,8 @@ int cluster_jxi488_cycle(
 	    jw = 0;
 	  }
 	  // label 254
-	  int jlr = 2;
 	  for (int ilr290 = 1; ilr290 <= 2; ilr290++) {
 	    int ipol = (ilr290 % 2 == 0) ? 1 : -1;
-	    if (ilr290 == 2) jlr = 1;
 	    double extsec = cid->c1->ecsc[ilr290 - 1];
 	    double qext = extsec * cid->sqsfi / cid->c1->gcs;
 	    double extrat = extsec / cid->c1->ecs;
@@ -1554,8 +1632,6 @@ int cluster_jxi488_cycle(
 	    double qschu = imag(s0) * csch;
 	    double pschu = real(s0) * csch;
 	    s0mag = cabs(s0) * cs0;
-	    double refinr = real(cid->c1->fsac[ilr290 - 1][ilr290 - 1]) / real(cid->c1->tfsas);
-	    double extcor = imag(cid->c1->fsac[ilr290 - 1][ilr290 - 1]) / imag(cid->c1->tfsas);
 	    // oindex remains unchanged
 	    if (ipol == -1) {
 	      output->vec_dir_scc1[oindex] = scasec;
@@ -1706,7 +1782,6 @@ int cluster_jxi488_cycle(
 #ifdef USE_NVTX
   nvtxRangePop();
 #endif
-  if (jer == 0) output->vec_jxi[jindex - 1] = jxi488;
   interval_end = chrono::high_resolution_clock::now();
   elapsed = interval_end - interval_start;
   message = "angle loop for scale " + to_string(jxi488) + " took " + to_string(elapsed.count()) + "s.\n";
@@ -1813,12 +1888,9 @@ ClusterIterationData::ClusterIterationData(const GeometryConfiguration *gconf, c
   firstxi = lastxi-xiblock+1;
   if (lastxi > sconf->number_of_scales) lastxi = sconf->number_of_scales;
 
-#if defined(USE_MAGMA) || defined(USE_CUBLAS)
-  // GPU of the process, or -1 if it has none (the matrices are inverted on the CPU).
+  // GPU of the process, or -1 if it has none (the matrices are inverted on
+  // the CPU). The survey of the resources (ResourceSurvey) uses the same rule.
   proc_device = (device_count > 0) ? mpidata->rank % device_count : -1;
-#else
-  proc_device = 0;
-#endif
 
   // the first time the object is used, it will be a "first iteration", to ensure data structures are properly initialised.
   is_first_scale = 1;
@@ -2094,19 +2166,14 @@ ClusterIterationData::ClusterIterationData(const mixMPI *mpidata, const int devi
   firstxi = lastxi-xiblock+1;
   if (lastxi > number_of_scales) lastxi = number_of_scales;
 
-#if defined(USE_MAGMA) || defined(USE_CUBLAS)
-  // GPU of the process, or -1 if it has none (the matrices are inverted on the CPU).
+  // GPU of the process, or -1 if it has none (the matrices are inverted on
+  // the CPU). The survey of the resources (ResourceSurvey) uses the same rule.
   proc_device = (device_count > 0) ? mpidata->rank % device_count : -1;
-#else
-  proc_device = 0;
-#endif
   MPI_Bcast(&is_first_scale, 1, MPI_C_BOOL, 0, MPI_COMM_WORLD);
 }
 
 void ClusterIterationData::mpibcast(const mixMPI *mpidata) {
   c1->mpibcast(mpidata);
-  const int ndi = c1->nsph * c1->nlim;
-  const np_int ndit = 2 * ndi;
   MPI_Bcast(gaps, c1->nsph, MPI_DOUBLE, 0, MPI_COMM_WORLD);
   MPI_Bcast(tqev, 3, MPI_DOUBLE, 0, MPI_COMM_WORLD);
   MPI_Bcast(tqsv, 3, MPI_DOUBLE, 0, MPI_COMM_WORLD);
@@ -2174,7 +2241,6 @@ void ClusterIterationData::mpibcast(const mixMPI *mpidata) {
 #endif
 
 ClusterIterationData::~ClusterIterationData() {
-  const int nsph = c1->nsph;
   delete[] am_vector;
   delete[] am;
   for (int zi = c1->lm - 1; zi > -1; zi--) {
@@ -2309,9 +2375,7 @@ long ClusterIterationData::get_size(const GeometryConfiguration *gconf, const Sc
 int ClusterIterationData::update_orders(double **rcf, int inner_order, int outer_order) {
   int result = 0;
   int old_lm = c1->lm;
-  np_int old_ndit = 2 * c1->nsph * c1->nlim;
   ((ParticleDescriptorCluster *)c1)->update_orders(inner_order, outer_order);
-  const int ndi = c1->ndi;
   const np_int ndit = (np_int)c1->ndit;
   for (int zi = 0; zi < old_lm; zi++) {
     for (int zj = 0; zj < 3; zj++) {

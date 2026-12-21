@@ -28,6 +28,7 @@
 #include <regex>
 #include <string>
 #include <cstring>
+#include <vector>
 #ifdef USE_MPI
 #ifndef MPI_VERSION
 #include <mpi.h>
@@ -124,6 +125,7 @@ GeometryConfiguration::GeometryConfiguration(
   _accuracy_goal = 1.0e-07;
   _ref_iters = 5;
   _offload_flag = false;
+  _quad_precision_flag = false;
   _debug_am = false;
 }
 
@@ -171,6 +173,7 @@ GeometryConfiguration::GeometryConfiguration(const GeometryConfiguration& rhs)
   _accuracy_goal = rhs._accuracy_goal;
   _ref_iters = rhs._ref_iters;
   _offload_flag = rhs._offload_flag;
+  _quad_precision_flag = rhs._quad_precision_flag;
   _debug_am = rhs._debug_am;
 }
 
@@ -218,6 +221,7 @@ GeometryConfiguration::GeometryConfiguration(const mixMPI *mpidata) {
   MPI_Bcast(&_accuracy_goal, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
   MPI_Bcast(&_ref_iters, 1, MPI_INT, 0, MPI_COMM_WORLD);
   MPI_Bcast(&_offload_flag, 1, MPI_C_BOOL, 0, MPI_COMM_WORLD);
+  MPI_Bcast(&_quad_precision_flag, 1, MPI_C_BOOL, 0, MPI_COMM_WORLD);
   MPI_Bcast(&_debug_am, 1, MPI_C_BOOL, 0, MPI_COMM_WORLD);
 }
 
@@ -261,6 +265,7 @@ void GeometryConfiguration::mpibcast(const mixMPI *mpidata) {
   MPI_Bcast(&_accuracy_goal, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
   MPI_Bcast(&_ref_iters, 1, MPI_INT, 0, MPI_COMM_WORLD);
   MPI_Bcast(&_offload_flag, 1, MPI_C_BOOL, 0, MPI_COMM_WORLD);
+  MPI_Bcast(&_quad_precision_flag, 1, MPI_C_BOOL, 0, MPI_COMM_WORLD);
   MPI_Bcast(&_debug_am, 1, MPI_C_BOOL, 0, MPI_COMM_WORLD);
 }
 #endif
@@ -356,7 +361,8 @@ GeometryConfiguration* GeometryConfiguration::from_legacy(const std::string& fil
       }
     }
   }
-  double in_th_start, in_th_end, in_th_step, sc_th_start, sc_th_end, sc_th_step;
+  double in_th_start = 0.0, in_th_end = 0.0, in_th_step = 0.0;
+  double sc_th_start = 0.0, sc_th_end = 0.0, sc_th_step = 0.0;
   re = regex("-?[0-9]+\\.[0-9]+([eEdD][-+]?[0-9]+)?");
   str_target = line_at(last_read_line++);
   for (int ri = 0; ri < 6; ri++) {
@@ -372,7 +378,8 @@ GeometryConfiguration* GeometryConfiguration::from_legacy(const std::string& fil
     str_target = m.suffix().str();
   }
 
-  double in_ph_start, in_ph_end, in_ph_step, sc_ph_start, sc_ph_end, sc_ph_step;
+  double in_ph_start = 0.0, in_ph_end = 0.0, in_ph_step = 0.0;
+  double sc_ph_start = 0.0, sc_ph_end = 0.0, sc_ph_step = 0.0;
   str_target = line_at(last_read_line++);
   for (int ri = 0; ri < 6; ri++) {
     regex_search(str_target, m, re);
@@ -426,6 +433,13 @@ GeometryConfiguration* GeometryConfiguration::from_legacy(const std::string& fil
       }
     }
     if (str_target_size > 14) {
+      if (str_target.substr(0, 14).compare("USE_QUADRUPLE=") == 0) {
+	re = regex("[0-9]+");
+	regex_search(str_target, m, re);
+	short quadruple_flag = (short)stoi(m.str());
+	conf->_quad_precision_flag = (quadruple_flag > 0) ? true : false;
+	is_parsed = true;
+      }
       if (str_target.substr(0, 14).compare("MEMORY_POLICY=") == 0) {
 	conf->_memory_policy = parse_memory_policy(str_target.substr(14));
 	is_parsed = true;
@@ -477,7 +491,7 @@ GeometryConfiguration* GeometryConfiguration::from_legacy(const std::string& fil
 	else if (str_inv_mode.compare("RBT") == 0) inv_mode = RuntimeSettings::INV_MODE_RBT;
 	// else if (str_inv_mode.compare("SVD") == 0) inv_mode = RuntimeSettings::INV_MODE_SVD;
 	else {
-	  throw(UnrecognizedConfigurationException("[ERROR] unrecognized option \"" + str_target + "\"!\n"));
+	  throw(UnrecognizedConfigurationException("unrecognized option \"" + str_target + "\""));
 	}
 	conf->_invert_mode = inv_mode;
 	is_parsed = true;
@@ -501,7 +515,7 @@ GeometryConfiguration* GeometryConfiguration::from_legacy(const std::string& fil
       if (str_target.size() > 0) {
 	if (str_target.substr(0, 1).compare("#") != 0) {
 	  // ERROR: found an unrecognized option that is not marked as comment
-	  throw(UnrecognizedConfigurationException("[ERROR] unrecognized option \"" + str_target + "\"!\n"));
+	  throw(UnrecognizedConfigurationException("unrecognized option \"" + str_target + "\""));
 	}
       }
     }
@@ -523,6 +537,7 @@ RuntimeSettings::RuntimeSettings() {
   _max_ref_iters = 5;
   _use_refinement = false;
   _use_offload = true;
+  _use_quad_precision = false;
 #ifndef USE_TARGET_OFFLOAD
   _use_offload = false;
 #endif // USE_TARGET_OFFLOAD
@@ -539,7 +554,11 @@ RuntimeSettings::RuntimeSettings(GeometryConfiguration *gconf, Logger *ptr_logge
   _max_ref_iters = gconf->ref_iters;
   _use_refinement = gconf->refine_flag;
   _use_offload = gconf->offload_flag;
+  _use_quad_precision = gconf->quad_precision_flag;
   _device_policy = gconf->device_policy;
+#ifndef ENABLE_QUADS
+  _use_quad_precision = false;
+#endif // ENABLE_QUADS
 #ifndef USE_TARGET_OFFLOAD
   _use_offload = false;
 #endif // USE_TARGET_OFFLOAD
@@ -570,27 +589,9 @@ ScattererConfiguration::ScattererConfiguration(
       if (li == 0 && _use_external_sphere) _max_layers += 1;
     }
   }
+  // The radii are checked by the programs, with check_type_radii(), which
+  // lists all the problems with the messages of model_maker.py.
   _rcf = rcf_vector;
-  for (int ci = 0; ci < _configurations; ci++) {
-    int num_layers = _nshl_vec[ci];
-    double last_rcf = -1.0;
-    for (int cj = 0; cj < num_layers; cj++) {
-      if (rcf_vector[ci][cj] < last_rcf) {
-	string message = "[ERROR] invalid radius in layer " + to_string(cj + 1) +
-	  " for spheres of type " + to_string(ci + 1) + "!\n";
-	throw(UnrecognizedConfigurationException(message));
-      } else {
-	last_rcf = rcf_vector[ci][cj];
-      }
-    }
-    if (ci == 0 && _use_external_sphere) {
-      if (rcf_vector[0][num_layers] < 1.0) {
-	string message = "[ERROR] invalid radius in layer " + to_string(num_layers + 1) +
-	  " for sphere of type 1!\n";
-	throw(UnrecognizedConfigurationException(message));
-      }
-    }
-  }
   _idfc = dielectric_func_type;
   _dc0_matrix = dc_matrix;
   _exdc = ex;
@@ -786,7 +787,8 @@ ScattererConfiguration* ScattererConfiguration::from_dedfb(const std::string& de
     return checked_line(file_lines, num_lines, index, dedfb_file_name, current_line);
   };
   return parse_guarded(dedfb_file_name, current_line, [&]() -> ScattererConfiguration* {
-  int fnsph, fies;
+  // The loops below assign every value, or stoi() and stod() throw.
+  int fnsph = 0, fies = 0;
   re = regex("[0-9]+");
   string str_target = line_at(last_read_line);
   for (int ri = 0; ri < 2; ri++) {
@@ -796,7 +798,7 @@ ScattererConfiguration* ScattererConfiguration::from_dedfb(const std::string& de
     str_target = m.suffix().str();
   }
   if (fies != 0) fies = 1;
-  double fexdc, fwp, fxip;
+  double fexdc = 0.0, fwp = 0.0, fxip = 0.0;
   str_target = line_at(++last_read_line);
   re = regex("-?[0-9]+\\.[0-9]+([eEdD][-+]?[0-9]+)?");
   for (int ri = 0; ri < 3; ri++) {
@@ -809,7 +811,7 @@ ScattererConfiguration* ScattererConfiguration::from_dedfb(const std::string& de
     if (ri == 2) fxip = stod(str_number);
     str_target = m.suffix().str();
   }
-  int fidfc, fnxi, finstpc, finsn;
+  int fidfc = 0, fnxi = 0, finstpc = 0, finsn = 0;
   re = regex("-?[0-9]+");
   for (int ri = 0; ri < 4; ri++) {
     regex_search(str_target, m, re);
@@ -1275,6 +1277,52 @@ void ScattererConfiguration::get_configurations(int *configurations) const {
 
 double ScattererConfiguration::get_radius(int index) const {
   return _radii_of_spheres[get_configuration(index)];
+}
+
+/*! \brief Format a number as printf does.
+ *
+ * \param format: `const char *` A printf format with one `double` conversion.
+ * \param value: `double` The value.
+ * \return text: `std::string` The formatted value.
+ */
+static std::string format_value(const char *format, double value) {
+  char buffer[64];
+  snprintf(buffer, sizeof(buffer), format, value);
+  return std::string(buffer);
+}
+
+std::vector<std::string> ScattererConfiguration::check_type_radii() const {
+  // Same rules and messages as layer_radii_problems() and build_model() in
+  // src/scripts/nptm_model.py.
+  std::vector<std::string> problems;
+  for (int ci = 0; ci < _configurations; ci++) {
+    if (!(_radii_of_spheres[ci] > 0.0)) {
+      problems.push_back(
+        "type " + to_string(ci + 1) + ": the radius must be positive ("
+        + format_value("%g", _radii_of_spheres[ci]) + " given)!"
+      );
+    }
+    const bool coating = (ci == 0 && _use_external_sphere);
+    const int num_radii = _nshl_vec[ci] + (coating ? 1 : 0);
+    std::string layers = "";
+    for (int cj = 0; cj < num_radii; cj++) {
+      const double value = _rcf[ci][cj];
+      std::string problem = "";
+      if (!(value > 0.0)) {
+        problem = "layer radius " + to_string(cj + 1) + ": " + format_value("%g", value)
+          + " is not positive.";
+      } else if (cj > 0 && value <= _rcf[ci][cj - 1]) {
+        problem = "layer radius " + to_string(cj + 1) + ": " + format_value("%g", value)
+          + " is not larger than the previous one (" + format_value("%g", _rcf[ci][cj - 1]) + ").";
+      } else if (value > 1.0 && !(coating && cj == num_radii - 1)) {
+        problem = "layer radius " + to_string(cj + 1) + ": " + format_value("%g", value)
+          + " is larger than 1 (only the external coating of an inclusion can be).";
+      }
+      if (problem != "") layers += ((layers == "") ? "" : "; ") + problem;
+    }
+    if (layers != "") problems.push_back("type " + to_string(ci + 1) + ", " + layers);
+  }
+  return problems;
 }
 
 void ScattererConfiguration::print() {
@@ -1748,7 +1796,7 @@ int *check_overlaps(
   const int nsphg = gconf->number_of_spheres;
   const int nn = nsphs * nsphs;
   if (nsphs != nsphg)
-    throw(UnrecognizedConfigurationException("[ERROR] mismatch in number of spheres!"));
+    throw(UnrecognizedConfigurationException("mismatch in number of spheres"));
   int num_overlaps = 0;
   int *index_matrix = new int[nn]();
   // The radius of each sphere, from the configuration (type) of the sphere.
@@ -1770,7 +1818,6 @@ int *check_overlaps(
       const double z1 = gconf->get_sph_z(i1);
       const double r0 = radii[i0];
       const double r1 = radii[i1];
-      const double r_sum = (r0 + r1);
       const double dist2 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)
 	+ (z1 - z0) * (z1 - z0);
       const double dist = sqrt(dist2);
@@ -1818,4 +1865,125 @@ double get_overlap(
   const double dist = sqrt(dist2);
   double result = (dist > r_sum) ? 0.0 : r_sum - dist;
   return result;
+}
+
+std::vector<std::string> check_inclusion(
+  const ScattererConfiguration *sconf, const GeometryConfiguration *gconf
+) {
+  // Same rules and messages as find_protrusions(), report_protrusions() and
+  // build_model() in src/scripts/nptm_model.py.
+  std::vector<std::string> problems;
+  if (!sconf->use_external_sphere) {
+    problems.push_back(
+      "the scatterer configuration of an inclusion must define the external coating "
+      "(IES = 1 and one more layer radius for type 1)!"
+    );
+    return problems;
+  }
+  const int nsph = sconf->number_of_spheres;
+  int *configurations = new int[nsph];
+  sconf->get_configurations(configurations);
+  // The first sphere is of type 1 by construction (configuration 0).
+  for (int si = 1; si < nsph; si++) {
+    if (configurations[si] == 0) {
+      problems.push_back(
+        "type 1 is the host of the inclusion: only the first sphere can be of type 1!"
+      );
+      break;
+    }
+  }
+  const double radius = sconf->get_type_radius(0) * sconf->get_rcf(0, sconf->get_nshl(0));
+  std::vector<int> spheres;
+  std::vector<double> excesses;
+  for (int si = 0; si < nsph; si++) {
+    const double x = gconf->get_sph_x(si);
+    const double y = gconf->get_sph_y(si);
+    const double z = gconf->get_sph_z(si);
+    const double excess = sqrt(x * x + y * y + z * z)
+      + sconf->get_type_radius(configurations[si]) - radius;
+    if (excess > INCLUSION_PROTRUSION_TOLERANCE * radius) {
+      spheres.push_back(si + 1);
+      excesses.push_back(excess);
+    }
+  }
+  delete[] configurations;
+  const int count = spheres.size();
+  if (count > 0) {
+    problems.push_back(
+      to_string(count) + " sphere" + ((count > 1) ? "s" : "") + " of the inclusion protrude"
+      + ((count > 1) ? "" : "s") + " from the external coating (radius "
+      + format_value("%.3e", radius) + " m, centred in the origin), which must include "
+      "all of them."
+    );
+    const int limit = 10;
+    for (int si = 0; si < count && si < limit; si++) {
+      problems.push_back(
+        "sphere " + to_string(spheres[si]) + " protrudes by "
+        + format_value("%.3e", excesses[si]) + " m."
+      );
+    }
+    if (count > limit) {
+      problems.push_back("... and " + to_string(count - limit) + " more spheres.");
+    }
+  }
+  return problems;
+}
+
+std::vector<std::string> check_tiny_distances(
+  const ScattererConfiguration *sconf, const GeometryConfiguration *gconf
+) {
+  std::vector<std::string> warnings;
+  const int nsph = sconf->number_of_spheres;
+  const double threshold = TINY_DISTANCE_TOLERANCE;
+  std::vector<int> spheres;
+  std::vector<double> distances;
+  for (int si = 0; si < nsph; si++) {
+    const double x = gconf->get_sph_x(si);
+    const double y = gconf->get_sph_y(si);
+    const double z = gconf->get_sph_z(si);
+    const double distance = sqrt(x * x + y * y + z * z);
+    if (distance > 0.0 && distance < threshold) {
+      spheres.push_back(si + 1);
+      distances.push_back(distance);
+    }
+  }
+  const int count = spheres.size();
+  if (count > 0) {
+    warnings.push_back(
+      to_string(count) + " sphere centre" + ((count > 1) ? "s are" : " is") + " at a tiny distance from "
+      "the origin (below " + format_value("%.0e", threshold) + " m): HJV may fail for some scales or give "
+      "NaN results. Set "
+      "the coordinates to 0 if the centre" + ((count > 1) ? "s are" : " is") + " meant to be in the origin "
+      "(model_maker.py and the model builder do it with geometry_settings:zero_tolerance)."
+    );
+    const int limit = 10;
+    for (int si = 0; si < count && si < limit; si++) {
+      warnings.push_back(
+        "sphere " + to_string(spheres[si]) + " is at " + format_value("%.3e", distances[si])
+        + " m from the origin."
+      );
+    }
+    if (count > limit) {
+      warnings.push_back("... and " + to_string(count - limit) + " more spheres.");
+    }
+  }
+  return warnings;
+}
+
+void check_model(
+  const ScattererConfiguration *sconf, const GeometryConfiguration *gconf,
+  bool is_inclusion, const Logger *logger
+) {
+  std::vector<std::string> problems = sconf->check_type_radii();
+  if (is_inclusion) {
+    std::vector<std::string> inclusion_problems = check_inclusion(sconf, gconf);
+    problems.insert(problems.end(), inclusion_problems.begin(), inclusion_problems.end());
+  }
+  if (problems.size() > 0) {
+    for (const std::string& problem : problems) logger->err(problem + "\n");
+    throw UnrecognizedConfigurationException(
+      "the particle model is not valid (see the messages above): correct the "
+      "scatterer or the geometry configuration"
+    );
+  }
 }

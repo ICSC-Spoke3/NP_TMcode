@@ -78,7 +78,8 @@ Swap1* Swap1::from_hdf5(const std::string& file_name) {
   Swap1 *instance = NULL;
   unsigned int flags = H5F_ACC_RDONLY;
   HDFFile *hdf_file = new HDFFile(file_name, flags);
-  herr_t status = hdf_file->get_status();
+  // A file that cannot be opened gives no instance (NULL).
+  herr_t status = hdf_file->is_open() ? hdf_file->get_status() : (herr_t)-1;
   double *elements;
   string str_type;
   int nlmmt, nkv, lm, num_elements, index;
@@ -149,7 +150,6 @@ void Swap1::write_hdf5(const std::string& file_name) {
   List<string> rec_name_list(1);
   List<string> rec_type_list(1);
   List<void *> rec_ptr_list(1);
-  herr_t status;
   string str_type;
   int num_elements = 2 * _nlmmt * _nkv * _nkv;
   rec_name_list.set(0, "NLMMT");
@@ -175,8 +175,8 @@ void Swap1::write_hdf5(const std::string& file_name) {
   FileSchema schema(rec_num, rec_types, rec_names);
   HDFFile *hdf_file = HDFFile::from_schema(schema, file_name, H5F_ACC_TRUNC);
   for (int ri = 0; ri < rec_num; ri++)
-    status = hdf_file->write(rec_names[ri], rec_types[ri], rec_pointers[ri]);
-  status = hdf_file->close();
+    hdf_file->write(rec_names[ri], rec_types[ri], rec_pointers[ri]);
+  hdf_file->close();
 
   delete[] ptr_elements;
   delete[] rec_names;
@@ -263,7 +263,8 @@ Swap2* Swap2::from_hdf5(const std::string& file_name) {
   Swap2 *instance = NULL;
   unsigned int flags = H5F_ACC_RDONLY;
   HDFFile *hdf_file = new HDFFile(file_name, flags);
-  herr_t status = hdf_file->get_status();
+  // A file that cannot be opened gives no instance (NULL).
+  herr_t status = hdf_file->is_open() ? hdf_file->get_status() : (herr_t)-1;
   string str_type;
   int fnkv, fnlmmt, fnrvc;
   double value;
@@ -414,7 +415,6 @@ void Swap2::write_hdf5(const std::string& file_name) {
   List<string> rec_name_list(1);
   List<string> rec_type_list(1);
   List<void *> rec_ptr_list(1);
-  herr_t status;
   string str_type;
   rec_name_list.set(0, "NKV");
   rec_type_list.set(0, "INT32_(1)");
@@ -474,8 +474,8 @@ void Swap2::write_hdf5(const std::string& file_name) {
   FileSchema schema(rec_num, rec_types, rec_names);
   HDFFile *hdf_file = HDFFile::from_schema(schema, file_name, H5F_ACC_TRUNC);
   for (int ri = 0; ri < rec_num; ri++)
-    status = hdf_file->write(rec_names[ri], rec_types[ri], rec_pointers[ri]);
-  status = hdf_file->close();
+    hdf_file->write(rec_names[ri], rec_types[ri], rec_pointers[ri]);
+  hdf_file->close();
 
   delete[] rec_names;
   delete[] rec_types;
@@ -642,7 +642,8 @@ TFRFME* TFRFME::from_hdf5(const std::string& file_name) {
   TFRFME *instance = NULL;
   unsigned int flags = H5F_ACC_RDONLY;
   HDFFile *hdf_file = new HDFFile(file_name, flags);
-  herr_t status = hdf_file->get_status();
+  // A file that cannot be opened gives no instance (NULL).
+  herr_t status = hdf_file->is_open() ? hdf_file->get_status() : (herr_t)-1;
   double *elements;
   string str_type;
   int nlmmt, nrvc, num_elements;
@@ -803,7 +804,6 @@ void TFRFME::write_hdf5(const std::string& file_name) {
   List<string> rec_name_list(1);
   List<string> rec_type_list(1);
   List<void *> rec_ptr_list(1);
-  herr_t status;
   string str_type;
   rec_name_list.set(0, "LMODE");
   rec_type_list.set(0, "INT32_(1)");
@@ -882,8 +882,8 @@ void TFRFME::write_hdf5(const std::string& file_name) {
   FileSchema schema(rec_num, rec_types, rec_names);
   HDFFile *hdf_file = HDFFile::from_schema(schema, file_name, H5F_ACC_TRUNC);
   for (int ri = 0; ri < rec_num; ri++)
-    status = hdf_file->write(rec_names[ri], rec_types[ri], rec_pointers[ri]);
-  status = hdf_file->close();
+    hdf_file->write(rec_names[ri], rec_types[ri], rec_pointers[ri]);
+  hdf_file->close();
 
   delete[] ptr_elements;
   delete[] rec_names;

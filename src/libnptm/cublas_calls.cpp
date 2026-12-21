@@ -344,8 +344,8 @@ namespace {
 	  }
 	} else {
 	  if (curmax > 0.1) {
-	    snprintf(buffer, sizeof(buffer), "iteration %d achieved limiting residue %.5le. Cannot reach goal. Reverting.\n", ri, curmax);
-	    log_message(rs, buffer);
+	    snprintf(buffer, sizeof(buffer), "refinement iteration %d has the limiting residue %.5le, above the target: the inverse is not refined.\n", ri, curmax);
+	    log_message(rs, buffer, LOG_WARN);
 	    ref_err = 1;
 	  } else {
 	    snprintf(buffer, sizeof(buffer), "iteration %d achieved limiting residue %.5le. Stopping.\n", ri, curmax);
@@ -359,8 +359,8 @@ namespace {
 	  log_message(rs, buffer, LOG_WARN);
 	} else {
 	  ref_err = 1;
-	  snprintf(buffer, sizeof(buffer), "iteration %d has residue %.5le. Reverting to unrefined and stopping.\n", ri, curmax);
-	  log_message(rs, buffer);
+	  snprintf(buffer, sizeof(buffer), "refinement iteration %d has residue %.5le, larger than before: the inverse is not refined.\n", ri, curmax);
+	  log_message(rs, buffer, LOG_WARN);
 	}
 	break; // ri for
       }

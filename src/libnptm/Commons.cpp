@@ -19,8 +19,6 @@
  * \brief Implementation of the common data structures.
  * \ingroup model
  */
-#include <cstring>
-
 #ifdef USE_MPI
 #include <mpi.h>
 #endif
@@ -50,10 +48,9 @@ mixMPI::mixMPI() {
 #ifdef MPI_VERSION
 mixMPI::mixMPI(MPI_Comm comm){
   mpirunning = 1;
-  int ierr;
   // we should add some meaningful error checking and management here
-  ierr = MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-  ierr = MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
 }
 #endif
 
@@ -1247,7 +1244,6 @@ long ParticleDescriptorCluster::get_size(const GeometryConfiguration * gconf, co
   const int ncou = nsph * (nsph - 1);
   const int litpo = li + li + 1;
   const int litpos = litpo * litpo;
-  const int lmpo = lm + 1;
   const int lmtpo = li + le + 1;
   const int lmtpos = lmtpo * lmtpo;
   const int nv3j = (lm * (lm + 1) * (2 * lm + 7)) / 6;
@@ -1636,12 +1632,9 @@ long ParticleDescriptorInclusion::get_size(const GeometryConfiguration * gconf, 
   const int ncou = nsph * (nsph - 1);
   const int litpo = li + li + 1;
   const int litpos = litpo * litpo;
-  const int lmpo = lm + 1;
   const int lmtpo = li + le + 1;
   const int lmtpos = lmtpo * lmtpo;
   const int nv3j = (lm * (lm + 1) * (2 * lm + 7)) / 6;
-  const int ndi = nsph * nlim;
-  const int ndit = 2 * nsph * nlim;
   const int nllt = (nlemt == 0) ? 2 * nsph * li * (li + 2) : nlemt;
   const int ndm = 2 * (nsph * nlim + nlem);
   long result = sizeof(short) * 2;

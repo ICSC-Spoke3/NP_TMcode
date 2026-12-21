@@ -205,7 +205,7 @@ def scale_legacy_edfb(config):
             file_line = input_file.readline()
             file_line = file_line.replace("D", "E").replace("d", "e")
             output_file.write(file_line)
-    # Read and copy the optical constants
+    # Read and copy the optical functions
     file_line = input_file.readline()
     while(file_line != ""):
         file_line = file_line.replace("D", "E").replace("d", "e")

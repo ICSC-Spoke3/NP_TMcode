@@ -132,8 +132,13 @@ ANGLE_DATASETS = (
 ## \brief First bytes of an HDF5 file.
 HDF5_SIGNATURE = b'\x89HDF\r\n\x1a\n'
 
-## \brief A real number as written in the legacy files (also FORTRAN `D` exponents).
-FLOAT_PATTERN = r'[-+]?(?:\d+\.\d*|\.\d+)(?:[DdEe][-+]?\d+)?'
+## \brief A real number as written in the legacy files (also FORTRAN `D`
+#  exponents, and the NaN and infinite values of the C++ and FORTRAN programs:
+#  `NAN`, `-NAN`, `INF`, `NaN`, `Infinity`).
+FLOAT_PATTERN = (
+    r'[-+]?(?:(?:\d+\.\d*|\.\d+)(?:[DdEe][-+]?\d+)?'
+    r'|(?<![A-Za-z0-9])(?:[Nn][Aa][Nn]|[Ii][Nn][Ff](?:[Ii][Nn][Ii][Tt][Yy])?)(?![A-Za-z0-9]))'
+)
 
 ## \brief A `LABEL=value` pair of the legacy files.
 LABEL_VALUE = re.compile(r'([A-Za-z][A-Za-z0-9]*)=\s*(' + FLOAT_PATTERN + ')')
@@ -201,6 +206,11 @@ def main():
         print("ERROR: %s" % ex)
         return 1
     wavelengths = len(set(row[0] for name in tables for row in tables[name]))
+    nonfinite = count_nonfinite_rows(tables)
+    if (nonfinite > 0):
+        print(
+            "WARNING: %d rows hold NaN or infinite values (written as NAN or INF)." % nonfinite
+        )
     print(
         "%s: %d wavelengths read from %s (%s); written %s." % (
             "parse_output.py", wavelengths, config['result_file'], file_format,
@@ -208,6 +218,18 @@ def main():
         )
     )
     return 0
+
+## \brief Count the rows of the tables that hold NaN or infinite values.
+#
+#  \param tables: `dict` The rows of the CSV files, by file suffix.
+#  \returns count: `int` The number of rows with a non-finite value.
+def count_nonfinite_rows(tables):
+    count = 0
+    for name in tables:
+        for row in tables[name]:
+            if any(not math.isfinite(v) for v in row):
+                count += 1
+    return count
 
 ## \brief Parse the command line arguments.
 #
