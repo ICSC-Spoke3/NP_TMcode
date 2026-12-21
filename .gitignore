@@ -13,6 +13,7 @@ build/trapping/*
 doc/build/*
 src/libnptm/.libs
 src/libnptm/*.lo
+src/scripts/__pycache__/
 src/*/.deps
 src/*/.dirstamp
 src/*/*.o
