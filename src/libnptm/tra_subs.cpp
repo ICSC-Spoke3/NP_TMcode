@@ -68,7 +68,6 @@ void camp(dcomplex *ac, dcomplex **am0m, dcomplex *ws, CIL *cil) {
 
 void czamp(dcomplex *ac, dcomplex **amd, int **indam, dcomplex *ws, CIL *cil) {
   const dcomplex cc0 = 0.0 + 0.0 * I;
-  const dcomplex uim = 0.0 + 1.0 * I;
   dcomplex summ, sume;
   for (int im20 = 1; im20 <= cil->mxim; im20++) {
     int m = im20 - cil->mxmpo;
@@ -210,7 +209,6 @@ void ffrf(
 }
 
 void ffrt(dcomplex *ac, dcomplex *ws, double *ffte, double *ffts, CIL *cil) {
-  const dcomplex cc0 = 0.0 + 0.0 * I;
   const dcomplex uim = 0.0 + 1.0 * I;
   const double sq2i = 1.0 / sqrt(2.0);
   const dcomplex sq2iti = uim * sq2i;
@@ -303,7 +301,7 @@ dcomplex *frfmer(
 }
 
 void pwmalp(dcomplex **w, double *up, double *un, dcomplex *ylm, int lw) {
-  dcomplex cp1, cm1, cp2, cm2, cl;
+  dcomplex cp1, cm1, cp2, cm2;
   const dcomplex uim = 0.0 + 1.0 * I;
   const double four_pi = acos(0.0) * 8.0;
   const int nlwm = lw * (lw + 2);
@@ -389,7 +387,7 @@ void wamff(
   const dcomplex uim = 0.0 + 1.0 * I;
   dcomplex cfam, cf1, cf2;
   double rho, cph, sph, cth, sth, r;
-  double ftc1, ftc2;
+  double ftc1 = 0.0, ftc2 = 0.0;
   double *up = new double[3];
   double *un = new double[3];
   w = new dcomplex*[nlmmt];
@@ -466,6 +464,9 @@ void wamff(
 	  ftc1 = ftcn;
 	  ftc2 = ftcn;
 	  // goes to 48
+	} else { // label 47 (without the factor of label 46)
+	  ftc1 = 2.0 * cthl / (cthl * rir + cth);
+	  ftc2 = 2.0 * cthl / (cthl + cth * rir);
 	}
       } else if (lmode == 1) { // label 46
 	cfam *= ((cph + uim * sph) * sth * pmf);

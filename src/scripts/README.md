@@ -18,6 +18,26 @@ where `YAML_CONFIGURATION_FILE` must be a valid `YAML` model description (exampl
 
    > $PATH_TO_SCRIPT/model_maker.py --help
 
+The models are built by the `nptm_model.py` module, which the script imports: it reads and writes the `YAML` configuration (`read_config()`, `write_config()`), builds the scatterer and geometry configurations (`build_model()`, with the random generators), estimates the resources (`estimate_resources()`, `model_summary()`) and writes the input files (`write_legacy_sconf()`, `write_legacy_gconf()`) and the 3D model (`write_obj()`, which needs `pyvista`). Its functions do not print: they report their messages through a callback and raise `ModelError` when a configuration cannot be built, so that other tools (such as a graphical model builder) can use them.
+
+The same models can be built with a graphical tool, `model_builder.py`, which requires the `PySide6` module (for instance `pip install PySide6`) in addition to those of `model_maker.py`; its 3D view of the model uses `pyvistaqt` when it is installed (`pip install pyvistaqt`) and `matplotlib` otherwise:
+
+   > $PATH_TO_SCRIPT/model_builder.py [YAML_CONFIGURATION_FILE]
+
+It opens and saves the same `YAML` files (without their comments) and shows their settings in panels, with a help text for each one; the Model menu checks the settings, builds the model (reporting its radii and estimated requirements) and writes the input files, in the folders given by the configuration relative to the folder of the `YAML` file. The settings are described by the `nptm_gui_config.py` module.
+
+## Select the wavelengths of the dielectric constant tables
+
+Dense tables of dielectric constants give many wavelengths, and the duration of a calculation grows with their number. `filter_constants.py` selects a subset of the tabulated wavelengths of one or more tables (`CSV` files with the wavelength in meters, the real and the imaginary part, as in `ref_data`):
+
+   > $PATH_TO_SCRIPT/filter_constants.py --in TABLE1[,TABLE2,...] [--out OUT1[,OUT2,...]] [options]
+
+It keeps the first and the last wavelength of the window, the significant maxima and minima of the real and imaginary parts, enough points that the linear interpolation between them reproduces every tabulated value within the tolerance (`--threshold`, 1% by default, with a floor of `--floor` times the largest value of each part, for values close to 0), and enough points that the spacing does not exceed the regular step where the data allow it (`--rel-step`, 5% of the wavelength by default, and/or `--step` in meters). The selected points are tabulated points: nothing is extrapolated. With several tables, the script uses the range that all of them cover and writes every table on the same grid (the union of the selections, with the values interpolated from the original data), which the exact grid mode of `model_maker.py` and `model_builder.py` needs. It reports, for each table, the largest interpolation error and its ratio to the tolerance, and plots the result if `matplotlib` is installed (`--no-plots` disables it). More details are given issuing:
+
+   > $PATH_TO_SCRIPT/filter_constants.py --help
+
+Its tests: `python3 src/testing/test_filter_constants.py` (from any folder).
+
 ## Compare the results of *FORTRAN* and *C++* codes
 
 1. Follow the instructions to build and run the *FORTRAN* and *C++* versions of the code.
@@ -45,7 +65,7 @@ This script applies the Wiscombe criterion and its modifications to estimate the
 
    > $PATH_TO_SCRIPT/pywiscombe.py --li|le --wave=WAVELENGTH --rad=RADIUS
 
-Wavelength and radius must be expressed in meters, with the radius being equal to the minimum radius encircling the particle. More details are given with:
+Wavelength and radius must be expressed in meters, with the radius being equal to the minimum radius encircling the particle. For a particle in a medium, add `--n=EXDC`, the dielectric constant of the medium (the `EXDC` of the input files). More details are given with:
 
    > $PATH_TO_SCRIPT/pywiscombe.py --help
 
@@ -55,7 +75,7 @@ Wavelength and radius must be expressed in meters, with the radius being equal t
 
    > $PATH_TO_SCRIPT/guess_resources.py --edfb EDFB_FILE --geom GEOM_FILE [--backend magma|cublas|lapack|lucin] [--threads N] [--processes N] [--gpus N] [--host-ram GIB] [--gpu-ram GIB]
 
-The estimates are computed by the `nptm_estimates.py` module, which `model_maker.py` also uses. They reproduce the `get_size()` functions of the C++ code: a change in those functions must be copied to the module. The "minimum encircling radius" printed by both scripts is the one used by the code to choose the external order: the radius of the smallest sphere centred in the origin of the coordinates that contains the particle (the external sphere, for inclusions). This is the radius to give to `pywiscombe.py --le`.
+The estimates are computed by the `nptm_estimates.py` module, which `model_maker.py` (through `nptm_model.py`) also uses. They reproduce the `get_size()` functions of the C++ code: a change in those functions must be copied to the module. The "minimum encircling radius" printed by both scripts is the one used by the code to choose the external order: the radius of the smallest sphere centred in the origin of the coordinates that contains the particle (the external sphere, for inclusions). This is the radius to give to `pywiscombe.py --le`.
 
 ## Compute the mass, the tensor of inertia and the filling factor of a model
 

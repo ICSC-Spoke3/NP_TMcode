@@ -33,7 +33,7 @@
 
 using namespace std;
 
-/*! \brief Test a `ParticleDescriptorCluster` built from `test_data/cluster/case_3`.
+/*! \brief Test a `ParticleDescriptorCluster` built from `test_data/cluster` (`DCLU_case3_short`, `DEDFB_case3_short`).
  *
  * Read the legacy configuration files of the test case and build
  * the corresponding particle descriptor, then release it.
@@ -88,8 +88,8 @@ int main() {
 int test_cluster_case_3() {
   int result = 0;
   try {
-    const string geom_data_file = "../../test_data/cluster/case_3/DCLU";
-    const string scat_data_file = "../../test_data/cluster/case_3/DEDFB_33";
+    const string geom_data_file = "../../test_data/cluster/DCLU_case3_short";
+    const string scat_data_file = "../../test_data/cluster/DEDFB_case3_short";
     GeometryConfiguration *gconf = GeometryConfiguration::from_legacy(geom_data_file);
     ScattererConfiguration *sconf = ScattererConfiguration::from_dedfb(scat_data_file);
     ParticleDescriptor *pd = new ParticleDescriptorCluster(gconf, sconf);

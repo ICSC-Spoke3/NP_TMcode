@@ -19,6 +19,8 @@
  * \brief Implementation of the code output format system.
  * \ingroup io
  */
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <string>
@@ -61,6 +63,159 @@
 
 using namespace std;
 
+/*! \brief Whether a block of scales holds a scale computed without errors.
+ *
+ * The functions computing a scale store its number in `vec_jxi` (0 for the
+ * scales not computed yet) and mark a failure in `vec_ier`.
+ *
+ * \param vec_jxi: `const int *` The scale numbers of the block.
+ * \param vec_ier: `const short *` The error markers of the block.
+ * \param size: `int` The number of scales of the block.
+ * \return computed: `bool` True if some scale was computed without errors.
+ */
+static bool has_computed_scale(const int *vec_jxi, const short *vec_ier, int size) {
+  for (int i = 0; i < size; i++) {
+    if (vec_jxi[i] != 0 && vec_ier[i] == 0) return true;
+  }
+  return false;
+}
+
+/*! \brief Number of directions of the output data, counted in 64 bits.
+ *
+ * Computed as in the constructors of the output classes and in
+ * `ScatteringAngles`.
+ *
+ * \param gc: `const GeometryConfiguration *` The geometry configuration.
+ * \return ndirs: `long` The number of directions.
+ */
+static long output_direction_count(const GeometryConfiguration *gc) {
+  const int isam = gc->isam;
+  const long num_theta = angle_sweep_count(gc->in_theta_start, gc->in_theta_step, gc->in_theta_end);
+  const long num_thetas = (isam > 1) ? 1 : angle_sweep_count(gc->sc_theta_start, gc->sc_theta_step, gc->sc_theta_end);
+  const long num_phi = angle_sweep_count(gc->in_phi_start, gc->in_phi_step, gc->in_phi_end);
+  const long num_phis = (isam >= 1) ? 1 : angle_sweep_count(gc->sc_phi_start, gc->sc_phi_step, gc->sc_phi_end);
+  return num_theta * num_thetas * num_phi * num_phis;
+}
+
+/*! \brief Stop if the largest array of the output data exceeds the range of `int`.
+ *
+ * \param largest: `long` The number of values of the largest array.
+ * \param composition: `const std::string &` How the number is made, for the message.
+ * \throws ParseError If `largest` exceeds `INT_MAX`.
+ */
+static void check_output_array(long largest, const std::string &composition) {
+  if (largest > (long)INT_MAX) {
+    throw ParseError(
+      "the output data of this model need arrays of " + to_string(largest) + " values ("
+      + composition + "), more than the " + to_string(INT_MAX) + " that this version of "
+      "the code supports: reduce the number of directions (the incident and scattered "
+      "angles of the sweeps) or of scales, or split the scales into several runs"
+    );
+  }
+}
+
+/*! \brief Whether the values of one scale in a vector of results are not all finite.
+ *
+ * The vectors of results are ordered by scale: the values of the scale of
+ * index `jxi` in the block are the `count` values from `jxi * count`.
+ *
+ * \param vec: `const double *` The vector of results (NULL if not allocated).
+ * \param jxi: `int` The index of the scale in the block (0 for the first one).
+ * \param count: `long` The number of values of each scale.
+ * \return nonfinite: `bool` True if a value is NaN or infinite.
+ */
+static bool any_nonfinite(const double *vec, int jxi, long count) {
+  if (vec == NULL) return false;
+  const double *first = vec + jxi * count;
+  for (long i = 0; i < count; i++) {
+    if (!std::isfinite(first[i])) return true;
+  }
+  return false;
+}
+
+/*! \brief Whether the values of one scale in a vector of complex results are not all finite.
+ *
+ * \param vec: `const dcomplex *` The vector of results (NULL if not allocated).
+ * \param jxi: `int` The index of the scale in the block (0 for the first one).
+ * \param count: `long` The number of values of each scale.
+ * \return nonfinite: `bool` True if the real or the imaginary part of a value is NaN or infinite.
+ */
+static bool any_nonfinite(const dcomplex *vec, int jxi, long count) {
+  if (vec == NULL) return false;
+  const dcomplex *first = vec + jxi * count;
+  for (long i = 0; i < count; i++) {
+    if (!std::isfinite(real(first[i])) || !std::isfinite(imag(first[i]))) return true;
+  }
+  return false;
+}
+
+/*! \brief Copy the output data that depend only on the directions.
+ *
+ * Every scale computed without errors stores the same values (scattering
+ * angle, meridional plane, unit vectors) for the directions, so the output
+ * takes them from any such scale. The output of a thread or process whose
+ * scales all failed lacks them, and takes them from another block when the
+ * blocks are joined (`insert()`, `mpireceive()`).
+ *
+ * \param target: `T &` The output receiving the values.
+ * \param source: `const T &` The output giving them.
+ */
+template <class T> static void copy_direction_data(T &target, const T &source) {
+  const int n = target.ndirs;
+  memcpy(target.vec_dir_scand, source.vec_dir_scand, n * sizeof(double));
+  memcpy(target.vec_dir_cfmp, source.vec_dir_cfmp, n * sizeof(double));
+  memcpy(target.vec_dir_sfmp, source.vec_dir_sfmp, n * sizeof(double));
+  memcpy(target.vec_dir_cfsp, source.vec_dir_cfsp, n * sizeof(double));
+  memcpy(target.vec_dir_sfsp, source.vec_dir_sfsp, n * sizeof(double));
+  memcpy(target.vec_dir_un, source.vec_dir_un, 3 * n * sizeof(double));
+  memcpy(target.vec_dir_uns, source.vec_dir_uns, 3 * n * sizeof(double));
+}
+
+#ifdef MPI_VERSION
+/*! \brief Send to MPI process 0 the output data that depend only on the directions.
+ *
+ * See `copy_direction_data()`; `receive_direction_data()` receives them.
+ *
+ * \param source: `const T &` The output of this process.
+ */
+template <class T> static void send_direction_data(const T &source) {
+  const int n = source.ndirs;
+  MPI_Send(source.vec_dir_scand, n, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
+  MPI_Send(source.vec_dir_cfmp, n, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
+  MPI_Send(source.vec_dir_sfmp, n, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
+  MPI_Send(source.vec_dir_cfsp, n, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
+  MPI_Send(source.vec_dir_sfsp, n, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
+  MPI_Send(source.vec_dir_un, 3 * n, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
+  MPI_Send(source.vec_dir_uns, 3 * n, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
+}
+
+/*! \brief Receive the output data that depend only on the directions.
+ *
+ * Receives what `send_direction_data()` sends, and keeps it only if the
+ * output of process 0 lacks these data (see `copy_direction_data()`).
+ *
+ * \param target: `T &` The output of process 0.
+ * \param pid: `int` The process sending the data.
+ * \param keep: `bool` Whether to store the data received.
+ */
+template <class T> static void receive_direction_data(T &target, int pid, bool keep) {
+  const int n = target.ndirs;
+  double *buffer = new double[11 * n];
+  double *pointers[7] = {
+    target.vec_dir_scand, target.vec_dir_cfmp, target.vec_dir_sfmp,
+    target.vec_dir_cfsp, target.vec_dir_sfsp, target.vec_dir_un, target.vec_dir_uns
+  };
+  const int sizes[7] = {n, n, n, n, n, 3 * n, 3 * n};
+  int position = 0;
+  for (int vi = 0; vi < 7; vi++) {
+    MPI_Recv(buffer + position, sizes[vi], MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    if (keep) memcpy(pointers[vi], buffer + position, sizes[vi] * sizeof(double));
+    position += sizes[vi];
+  }
+  delete[] buffer;
+}
+#endif // MPI_VERSION
+
 //! \cond
 namespace {
   // Scattered theta and phi of a direction (TSDG, PSDG), as the FORTRAN
@@ -95,6 +250,8 @@ ClusterOutputInfo::ClusterOutputInfo(
   const ScattererConfiguration *sc, const GeometryConfiguration *gc,
   const mixMPI *mpidata, int first_xi, int xi_length
 ) {
+  // The arrays must fit the range of int (sizes, indices, MPI counts).
+  check_size_limits(sc, gc, xi_length);
   _skip_flag = 0;
   nsph = gc->number_of_spheres;
   li = gc->li;
@@ -323,6 +480,19 @@ ClusterOutputInfo::ClusterOutputInfo(
   vec_dir_mulclr = new double[16 * ndirs * xi_block_size]();
 }
 
+void ClusterOutputInfo::check_size_limits(
+  const ScattererConfiguration *sc, const GeometryConfiguration *gc, int xi_length
+) {
+  const long ndirs = output_direction_count(gc);
+  const long scales = (xi_length == 0) ? sc->number_of_scales : xi_length;
+  const long types = (sc->configurations > 1) ? sc->configurations : 1;
+  check_output_array(
+    16 * ndirs * types * scales,
+    "16 x " + to_string(ndirs) + " directions x " + to_string(types) + " sphere types x "
+    + to_string(scales) + " scales"
+  );
+}
+
 long ClusterOutputInfo::get_size(
   const ScattererConfiguration *sc, const GeometryConfiguration *gc,
   int first_xi, int xi_length
@@ -425,7 +595,7 @@ ClusterOutputInfo::ClusterOutputInfo(const std::string &hdf5_name) {
     vec_vk = new double[xi_block_size];
     status = hdf_file->read("VEC_VK", str_type, vec_vk);
     vec_xi = new double[xi_block_size];
-    status = hdf_file->read("VEC_VK", str_type, vec_xi);
+    status = hdf_file->read("VEC_XI", str_type, vec_xi);
     status = hdf_file->read("NCONF", "INT32_(1)", &configurations);
     str_type = "FLOAT64_(" + to_string(xi_block_size * configurations) + ")";
     vec_sphere_sizes = new double[xi_block_size * configurations];
@@ -981,6 +1151,11 @@ int ClusterOutputInfo::insert(const ClusterOutputInfo &rhs) {
       // Insert vectors whose size depends on wavelengths
       offset = xi1 - _first_xi;
       chunk_size = rhs.xi_block_size;
+      // The data of the directions come from a block with a scale computed
+      // without errors (see copy_direction_data()).
+      const bool take_directions = !has_computed_scale(vec_jxi, vec_ier, xi_block_size)
+        && has_computed_scale(rhs.vec_jxi, rhs.vec_ier, rhs.xi_block_size);
+      if (take_directions) copy_direction_data(*this, rhs);
       memcpy(vec_jxi + offset, rhs.vec_jxi, chunk_size * sizeof(int));
       memcpy(vec_ier + offset, rhs.vec_ier, chunk_size * sizeof(short));
       memcpy(vec_vk + offset, rhs.vec_vk, chunk_size * sizeof(double));
@@ -1142,6 +1317,157 @@ int ClusterOutputInfo::insert(const ClusterOutputInfo &rhs) {
     }
   }
   return result;
+}
+
+bool ClusterOutputInfo::has_nonfinite_results(int jxi) const {
+  const int jxindex = jxi - _first_xi;
+  if (jxindex < 0 || jxindex >= xi_block_size) return false;
+  if (any_nonfinite(vec_fsat, jxindex, 1)) return true;
+  if (any_nonfinite(vec_qschut, jxindex, 1)) return true;
+  if (any_nonfinite(vec_pschut, jxindex, 1)) return true;
+  if (any_nonfinite(vec_s0magt, jxindex, 1)) return true;
+  if (any_nonfinite(vec_scc1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_scc2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_abc1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_abc2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_exc1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_exc2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_albedc1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_albedc2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_qscamc1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_qscamc2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_qabsmc1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_qabsmc2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_qextmc1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_qextmc2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_sccrt1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_sccrt2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_abcrt1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_abcrt2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_excrt1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_excrt2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_fsac11, jxindex, 1)) return true;
+  if (any_nonfinite(vec_fsac21, jxindex, 1)) return true;
+  if (any_nonfinite(vec_fsac22, jxindex, 1)) return true;
+  if (any_nonfinite(vec_fsac12, jxindex, 1)) return true;
+  if (any_nonfinite(vec_qschuc1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_qschuc2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_pschuc1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_pschuc2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_s0magc1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_s0magc2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_cosavc1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_cosavc2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_raprc1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_raprc2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_fkc1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_fkc2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_sphere_sizes, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_sphere_ref_indices, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_sphere_scs, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_sphere_abs, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_sphere_exs, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_sphere_albs, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_sphere_sqscs, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_sphere_sqabs, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_sphere_sqexs, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_fsas, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_qschus, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_pschus, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_s0mags, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_cosavs, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_raprs, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_tqek1, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_tqsk1, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_tqek2, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_tqsk2, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_dir_sas11, jxindex, (configurations * ndirs))) return true;
+  if (any_nonfinite(vec_dir_sas21, jxindex, (configurations * ndirs))) return true;
+  if (any_nonfinite(vec_dir_sas12, jxindex, (configurations * ndirs))) return true;
+  if (any_nonfinite(vec_dir_sas22, jxindex, (configurations * ndirs))) return true;
+  if (any_nonfinite(vec_dir_muls, jxindex, 16 * (configurations * ndirs))) return true;
+  if (any_nonfinite(vec_dir_mulslr, jxindex, 16 * (configurations * ndirs))) return true;
+  if (any_nonfinite(vec_dir_sat11, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_sat21, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_sat12, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_sat22, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_scc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_scc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_abc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_abc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_exc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_exc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_albedc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_albedc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_qscc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_qscc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_qabc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_qabc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_qexc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_qexc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_sccrt1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_sccrt2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_abcrt1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_abcrt2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_excrt1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_excrt2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fsac11, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fsac21, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fsac12, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fsac22, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_sac11, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_sac21, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_sac12, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_sac22, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_qschuc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_qschuc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_pschuc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_pschuc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_s0magc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_s0magc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_cosavc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_cosavc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_raprc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_raprc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_flc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_flc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_frc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_frc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fkc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fkc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fxc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fxc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fyc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fyc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fzc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fzc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqelc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqelc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqerc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqerc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqekc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqekc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqexc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqexc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqeyc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqeyc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqezc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqezc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqslc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqslc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsrc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsrc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqskc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqskc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsxc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsxc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsyc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsyc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqszc1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqszc2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_mulc, jxindex, 16 * (ndirs))) return true;
+  if (any_nonfinite(vec_dir_mulclr, jxindex, 16 * (ndirs))) return true;
+  return false;
 }
 
 int ClusterOutputInfo::write(const std::string &output, const std::string &format) {
@@ -1797,17 +2123,22 @@ int ClusterOutputInfo::write_legacy(const std::string &output) {
       } else {
 	fprintf(p_outfile, "  XI=%15.7lE\n", vec_xi[jxi]);
       }
+      // A failed scale has no results: the other scales follow.
       if (vec_ier[jxi] == 1) {
 	fprintf(p_outfile, "  STOP IN HJV\n");
 	result = 1;
-	break; // jxi loop
+	continue; // jxi loop
       }
       if (vec_ier[jxi] == 2) {
 	fprintf(p_outfile, "  STOP IN DME\n");
 	result = 2;
-	break; // jxi loop
+	continue; // jxi loop
       }
-      double alamb = 2.0 * 3.141592653589793 / vec_vk[jxi];
+      if (vec_ier[jxi] == 3) {
+	fprintf(p_outfile, "  STOP IN MATRIX INVERSION: MATRIX SINGULAR\n");
+	result = 3;
+	continue; // jxi loop
+      }
       if (inpol == 0)
 	fprintf(p_outfile, "   LIN\n");
       else
@@ -2394,8 +2725,13 @@ int ClusterOutputInfo::mpireceive(const mixMPI *mpidata, int pid) {
       MPI_Recv(&chunk_size, 1, MPI_INT32_T, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       // Receive vectors of single values per scale
       offset = xi1 - _first_xi;
+      // The data of the directions come from a block with a scale computed
+      // without errors (see copy_direction_data()): they are received last.
+      const bool had_directions = has_computed_scale(vec_jxi, vec_ier, xi_block_size);
       MPI_Recv(vec_jxi + offset, chunk_size, MPI_INT32_T, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_ier + offset, chunk_size, MPI_SHORT, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+      const bool take_directions = !had_directions
+        && has_computed_scale(vec_jxi + offset, vec_ier + offset, chunk_size);
       MPI_Recv(vec_vk + offset, chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_xi + offset, chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_fsat + offset, chunk_size, MPI_C_DOUBLE_COMPLEX, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
@@ -2555,6 +2891,7 @@ int ClusterOutputInfo::mpireceive(const mixMPI *mpidata, int pid) {
       MPI_Recv(vec_dir_tqszc2 + offset, chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_dir_mulc + 16 * offset, 16 * chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_dir_mulclr + 16 * offset, 16 * chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+      receive_direction_data(*this, pid, take_directions);
     } else {
       MPI_Send(&result, 1, MPI_INT32_T, pid, 10, MPI_COMM_WORLD);
     }
@@ -2755,6 +3092,7 @@ int ClusterOutputInfo::mpisend(const mixMPI *mpidata) {
       MPI_Send(vec_dir_tqszc2, chunk_size, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
       MPI_Send(vec_dir_mulc, 16 * chunk_size, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
       MPI_Send(vec_dir_mulclr, 16 * chunk_size, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
+      send_direction_data(*this);
     }
   }
   return result;
@@ -2767,6 +3105,8 @@ InclusionOutputInfo::InclusionOutputInfo(
   const ScattererConfiguration *sc, const GeometryConfiguration *gc,
   const mixMPI *mpidata, int first_xi, int xi_length
 ) {
+  // The arrays must fit the range of int (sizes, indices, MPI counts).
+  check_size_limits(sc, gc, xi_length);
   _skip_flag = 0;
   nsph = gc->number_of_spheres;
   li = gc->li;
@@ -2951,6 +3291,17 @@ InclusionOutputInfo::InclusionOutputInfo(
   vec_dir_mulllr = new double[16 * ndirs * xi_block_size]();
 }
 
+void InclusionOutputInfo::check_size_limits(
+  const ScattererConfiguration *sc, const GeometryConfiguration *gc, int xi_length
+) {
+  const long ndirs = output_direction_count(gc);
+  const long scales = (xi_length == 0) ? sc->number_of_scales : xi_length;
+  check_output_array(
+    16 * ndirs * scales,
+    "16 x " + to_string(ndirs) + " directions x " + to_string(scales) + " scales"
+  );
+}
+
 long InclusionOutputInfo::get_size(
   const ScattererConfiguration *sc, const GeometryConfiguration *gc,
   int first_xi, int xi_length
@@ -3051,7 +3402,7 @@ InclusionOutputInfo::InclusionOutputInfo(const std::string &hdf5_name) {
     vec_vk = new double[xi_block_size];
     status = hdf_file->read("VEC_VK", str_type, vec_vk);
     vec_xi = new double[xi_block_size];
-    status = hdf_file->read("VEC_VK", str_type, vec_xi);
+    status = hdf_file->read("VEC_XI", str_type, vec_xi);
     status = hdf_file->read("NCONF", "INT32_(1)", &configurations);
     str_type = "FLOAT64_(" + to_string(xi_block_size * (configurations + 1)) + ")";
     vec_sphere_sizes = new double[xi_block_size * (configurations + 1)];
@@ -3470,6 +3821,11 @@ int InclusionOutputInfo::insert(const InclusionOutputInfo &rhs) {
       // Insert vectors whose size depends on wavelengths
       offset = xi1 - _first_xi;
       chunk_size = rhs.xi_block_size;
+      // The data of the directions come from a block with a scale computed
+      // without errors (see copy_direction_data()).
+      const bool take_directions = !has_computed_scale(vec_jxi, vec_ier, xi_block_size)
+        && has_computed_scale(rhs.vec_jxi, rhs.vec_ier, rhs.xi_block_size);
+      if (take_directions) copy_direction_data(*this, rhs);
       memcpy(vec_jxi + offset, rhs.vec_jxi, chunk_size * sizeof(int));
       memcpy(vec_ier + offset, rhs.vec_ier, chunk_size * sizeof(short));
       memcpy(vec_vk + offset, rhs.vec_vk, chunk_size * sizeof(double));
@@ -3587,6 +3943,114 @@ int InclusionOutputInfo::insert(const InclusionOutputInfo &rhs) {
     }
   }
   return result;
+}
+
+bool InclusionOutputInfo::has_nonfinite_results(int jxi) const {
+  const int jxindex = jxi - _first_xi;
+  if (jxindex < 0 || jxindex >= xi_block_size) return false;
+  if (any_nonfinite(vec_scs1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_scs2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_abs1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_abs2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_exs1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_exs2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_albeds1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_albeds2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_scsrt1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_scsrt2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_absrt1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_absrt2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_exsrt1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_exsrt2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_qschu1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_qschu2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_pschu1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_pschu2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_s0mag1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_s0mag2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_cosav1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_cosav2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_raprs1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_raprs2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_fk1, jxindex, 1)) return true;
+  if (any_nonfinite(vec_fk2, jxindex, 1)) return true;
+  if (any_nonfinite(vec_fsas11, jxindex, 1)) return true;
+  if (any_nonfinite(vec_fsas21, jxindex, 1)) return true;
+  if (any_nonfinite(vec_fsas22, jxindex, 1)) return true;
+  if (any_nonfinite(vec_fsas12, jxindex, 1)) return true;
+  if (any_nonfinite(vec_sphere_sizes, jxindex, ((configurations + 1)))) return true;
+  if (any_nonfinite(vec_sphere_ref_indices, jxindex, ((configurations + 1)))) return true;
+  if (any_nonfinite(vec_dir_scs1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_scs2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_abs1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_abs2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_exs1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_exs2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_albeds1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_albeds2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_scsrt1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_scsrt2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_absrt1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_absrt2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_exsrt1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_exsrt2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fsas11, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fsas21, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fsas12, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fsas22, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_sas11, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_sas21, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_sas12, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_sas22, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_qschu1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_qschu2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_pschu1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_pschu2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_s0mag1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_s0mag2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_cosav1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_cosav2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_rapr1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_rapr2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fl1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fl2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fr1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fr2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fk1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fk2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fx1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fx2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fy1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fy2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fz1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_fz2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqel1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqel2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqer1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqer2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqek1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqek2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqex1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqex2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqey1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqey2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqez1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqez2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsl1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsl2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsr1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsr2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsk1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsk2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsx1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsx2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsy1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsy2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsz1, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_tqsz2, jxindex, (ndirs))) return true;
+  if (any_nonfinite(vec_dir_mull, jxindex, 16 * (ndirs))) return true;
+  if (any_nonfinite(vec_dir_mulllr, jxindex, 16 * (ndirs))) return true;
+  return false;
 }
 
 int InclusionOutputInfo::write(const std::string &output, const std::string &format) {
@@ -4117,19 +4581,22 @@ int InclusionOutputInfo::write_legacy(const std::string &output) {
     // Wavelength loop
     for (int jxi = 0; jxi < xi_block_size; jxi++) {
 	int done_dirs = 0;
-	double alamb = 2.0 * 3.141592653589793238 / vec_vk[jxi];
 	fprintf(p_outfile, "========== JXI =%3d ====================\n", vec_jxi[jxi]);
 	if (idfc >= 0) {
 	  fprintf(p_outfile, "  VK=%15.7lE, XI=%15.7lE\n", vec_vk[jxi], vec_xi[jxi]);
 	} else {
 	  fprintf(p_outfile, "  XI=%15.7lE\n", vec_xi[jxi]);
 	}
+	// A failed scale has no results: the other scales follow.
 	if (vec_ier[jxi] == 1) {
 	  fprintf(p_outfile, "  STOP IN INDME\n");
-	  break;
+	  continue;
 	} else if (vec_ier[jxi] == 2) {
 	  fprintf(p_outfile, "  STOP IN OSPV\n");
-	  break;
+	  continue;
+	} else if (vec_ier[jxi] == 3) {
+	  fprintf(p_outfile, "  STOP IN MATRIX INVERSION: MATRIX SINGULAR\n");
+	  continue;
 	}
 	for (int i168 = 1; i168 <= configurations; i168++) {
 	  int cindex = jxi * (configurations + 1) + i168 - 1;
@@ -4534,8 +5001,13 @@ int InclusionOutputInfo::mpireceive(const mixMPI* mpidata, int pid) {
       // Receive vectors of single values per scale
       MPI_Recv(&chunk_size, 1, MPI_INT32_T, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       offset = xi1 - _first_xi;
+      // The data of the directions come from a block with a scale computed
+      // without errors (see copy_direction_data()): they are received last.
+      const bool had_directions = has_computed_scale(vec_jxi, vec_ier, xi_block_size);
       MPI_Recv(vec_jxi + offset, chunk_size, MPI_INT32_T, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_ier + offset, chunk_size, MPI_SHORT, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+      const bool take_directions = !had_directions
+        && has_computed_scale(vec_jxi + offset, vec_ier + offset, chunk_size);
       MPI_Recv(vec_vk + offset, chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_xi + offset, chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_scs1 + offset, chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
@@ -4649,6 +5121,7 @@ int InclusionOutputInfo::mpireceive(const mixMPI* mpidata, int pid) {
       MPI_Recv(vec_dir_tqsz2 + offset, chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_dir_mull + 16 * offset, 16 * chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_dir_mulllr + 16 * offset, 16 * chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+      receive_direction_data(*this, pid, take_directions);
     }  else {
       MPI_Send(&result, 1, MPI_INT32_T, pid, 10, MPI_COMM_WORLD);
     }
@@ -4802,6 +5275,7 @@ int InclusionOutputInfo::mpisend(const mixMPI *mpidata) {
       MPI_Send(vec_dir_tqsz2, chunk_size, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
       MPI_Send(vec_dir_mull, 16 * chunk_size, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
       MPI_Send(vec_dir_mulllr, 16 * chunk_size, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
+      send_direction_data(*this);
     }
   }
   return result;
@@ -4814,6 +5288,8 @@ SphereOutputInfo::SphereOutputInfo(
   const ScattererConfiguration *sc, const GeometryConfiguration *gc,
   const mixMPI *mpidata, int first_xi, int xi_length
 ) {
+  // The arrays must fit the range of int (sizes, indices, MPI counts).
+  check_size_limits(sc, gc, xi_length);
   _skip_flag = 0;
   _first_xi = first_xi;
   nsph = gc->number_of_spheres;
@@ -4846,10 +5322,11 @@ SphereOutputInfo::SphereOutputInfo(
   nxi = sc->number_of_scales;
   xi_block_size = (xi_length == 0) ? nxi : xi_length;
   jwtm = gc->jwtm;
-  lcalc = 0;
-  arg = 0.0 + I * 0.0;
   vec_jxi = new int[xi_block_size]();
   vec_ier = new short[xi_block_size]();
+  vec_jer = new short[xi_block_size]();
+  vec_lcalc = new int[xi_block_size]();
+  vec_arg = new dcomplex[xi_block_size]();
   vec_vk = new double[xi_block_size]();
   vec_xi = new double[xi_block_size]();
   vec_sphere_sizes = new double[configurations * xi_block_size]();
@@ -4922,6 +5399,19 @@ SphereOutputInfo::SphereOutputInfo(
   vec_dir_mulslr = new double[16 * nsph * ndirs * xi_block_size]();
 }
 
+void SphereOutputInfo::check_size_limits(
+  const ScattererConfiguration *sc, const GeometryConfiguration *gc, int xi_length
+) {
+  const long ndirs = output_direction_count(gc);
+  const long scales = (xi_length == 0) ? sc->number_of_scales : xi_length;
+  const long nsph = gc->number_of_spheres;
+  check_output_array(
+    16 * nsph * ndirs * scales,
+    "16 x " + to_string(nsph) + " spheres x " + to_string(ndirs) + " directions x "
+    + to_string(scales) + " scales"
+  );
+}
+
 long SphereOutputInfo::get_size(
   const ScattererConfiguration *sc, const GeometryConfiguration *gc,
   int first_xi, int xi_length
@@ -4942,11 +5432,12 @@ long SphereOutputInfo::get_size(
   const long _num_phis = (isam >= 1) ? 1 : angle_sweep_count(phs, phsstp, phslst);
   const long ndirs = _num_theta * _num_thetas * _num_phi * _num_phis;
   // The instance itself and its arrays, as allocated by the constructor
-  // (47 arrays, grouped by type and length).
+  // (50 arrays, grouped by type and length).
   long result = sizeof(SphereOutputInfo);
-  result += sizeof(int) * (xi_block_size);
-  result += sizeof(short) * (xi_block_size);
+  result += 2 * sizeof(int) * (xi_block_size);
+  result += 2 * sizeof(short) * (xi_block_size);
   result += 2 * sizeof(double) * (xi_block_size);
+  result += sizeof(dcomplex) * (xi_block_size);
   result += 17 * sizeof(double) * (configurations * xi_block_size);
   result += 2 * sizeof(dcomplex) * (configurations * xi_block_size);
   result += sizeof(double) * (_num_theta);
@@ -5002,14 +5493,22 @@ SphereOutputInfo::SphereOutputInfo(const std::string &hdf5_name) {
     status = hdf_file->read("XI1", "INT32_(1)", &_first_xi);
     status = hdf_file->read("NXI", "INT32_(1)", &xi_block_size);
     nxi = (_first_xi == 1) ? xi_block_size : xi_block_size + _first_xi;
-    lcalc = 0;
-    arg = 0.0 + I * 0.0;
     str_type = "INT32_(" + to_string(xi_block_size) + ")";
     vec_jxi = new int[xi_block_size];
     status = hdf_file->read("VEC_JXI", str_type, vec_jxi);
     str_type = "INT16_(" + to_string(xi_block_size) + ")";
     vec_ier = new short[xi_block_size];
     status = hdf_file->read("VEC_IER", str_type, vec_ier);
+    // The data of DME failures are absent from the files of earlier
+    // versions: they are then left at 0.
+    vec_jer = new short[xi_block_size]();
+    vec_lcalc = new int[xi_block_size]();
+    vec_arg = new dcomplex[xi_block_size]();
+    if (H5Lexists(hdf_file->get_file_id(), "VEC_JER", H5P_DEFAULT) > 0) {
+      status = hdf_file->read("VEC_JER", str_type, vec_jer);
+      status = hdf_file->read("VEC_LCALC", "INT32_(" + to_string(xi_block_size) + ")", vec_lcalc);
+      status = hdf_file->read("VEC_ARG", "FLOAT64_(" + to_string(2 * xi_block_size) + ")", vec_arg);
+    }
     str_type = "FLOAT64_(" + to_string(xi_block_size) + ")";
     vec_vk = new double[xi_block_size];
     status = hdf_file->read("VEC_VK", str_type, vec_vk);
@@ -5159,6 +5658,9 @@ SphereOutputInfo::~SphereOutputInfo() {
   if (_skip_flag != 1) {
     delete[] vec_jxi;
     delete[] vec_ier;
+    delete[] vec_jer;
+    delete[] vec_lcalc;
+    delete[] vec_arg;
     delete[] vec_vk;
     delete[] vec_xi;
     delete[] vec_sphere_sizes;
@@ -5229,8 +5731,16 @@ int SphereOutputInfo::insert(const SphereOutputInfo &rhs) {
       // Insert vectors whose sizes depend on wavelengths
       offset = xi1 - _first_xi;
       chunk_size = rhs.xi_block_size;
+      // The data of the directions come from a block with a scale computed
+      // without errors (see copy_direction_data()).
+      const bool take_directions = !has_computed_scale(vec_jxi, vec_ier, xi_block_size)
+        && has_computed_scale(rhs.vec_jxi, rhs.vec_ier, rhs.xi_block_size);
+      if (take_directions) copy_direction_data(*this, rhs);
       memcpy(vec_jxi + offset, rhs.vec_jxi, chunk_size * sizeof(int));
       memcpy(vec_ier + offset, rhs.vec_ier, chunk_size * sizeof(short));
+      memcpy(vec_jer + offset, rhs.vec_jer, chunk_size * sizeof(short));
+      memcpy(vec_lcalc + offset, rhs.vec_lcalc, chunk_size * sizeof(int));
+      memcpy(vec_arg + offset, rhs.vec_arg, chunk_size * sizeof(dcomplex));
       memcpy(vec_vk + offset, rhs.vec_vk, chunk_size * sizeof(double));
       memcpy(vec_xi + offset, rhs.vec_xi, chunk_size * sizeof(double));
       if (nsph != 1) {
@@ -5283,6 +5793,44 @@ int SphereOutputInfo::insert(const SphereOutputInfo &rhs) {
     }
   }
   return result;
+}
+
+bool SphereOutputInfo::has_nonfinite_results(int jxi) const {
+  const int jxindex = jxi - _first_xi;
+  if (jxindex < 0 || jxindex >= xi_block_size) return false;
+  if (any_nonfinite(vec_fsat, jxindex, 1)) return true;
+  if (any_nonfinite(vec_qschut, jxindex, 1)) return true;
+  if (any_nonfinite(vec_pschut, jxindex, 1)) return true;
+  if (any_nonfinite(vec_s0magt, jxindex, 1)) return true;
+  if (any_nonfinite(vec_sphere_sizes, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_sphere_ref_indices, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_scs, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_abs, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_exs, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_albeds, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_scsrt, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_absrt, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_exsrt, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_fsas, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_qschu, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_pschu, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_s0mag, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_cosav, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_raprs, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_tqek1, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_tqek2, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_tqsk1, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_tqsk2, jxindex, (configurations))) return true;
+  if (any_nonfinite(vec_dir_sas11, jxindex, (nsph * ndirs))) return true;
+  if (any_nonfinite(vec_dir_sas21, jxindex, (nsph * ndirs))) return true;
+  if (any_nonfinite(vec_dir_sas12, jxindex, (nsph * ndirs))) return true;
+  if (any_nonfinite(vec_dir_sas22, jxindex, (nsph * ndirs))) return true;
+  if (any_nonfinite(vec_dir_muls, jxindex, 16 * (nsph * ndirs))) return true;
+  if (any_nonfinite(vec_dir_mulslr, jxindex, 16 * (nsph * ndirs))) return true;
+  if (any_nonfinite(vec_dir_fx, jxindex, (nsph * _num_theta * _num_phi))) return true;
+  if (any_nonfinite(vec_dir_fy, jxindex, (nsph * _num_theta * _num_phi))) return true;
+  if (any_nonfinite(vec_dir_fz, jxindex, (nsph * _num_theta * _num_phi))) return true;
+  return false;
 }
 
 int SphereOutputInfo::write(const std::string &output, const std::string &format) {
@@ -5381,6 +5929,15 @@ int SphereOutputInfo::write_hdf5(const std::string &file_name) {
   rec_name_list->append("VEC_IER");
   rec_type_list->append("INT16_(" + to_string(xi_block_size) + ")");
   rec_ptr_list->append(vec_ier);
+  rec_name_list->append("VEC_JER");
+  rec_type_list->append("INT16_(" + to_string(xi_block_size) + ")");
+  rec_ptr_list->append(vec_jer);
+  rec_name_list->append("VEC_LCALC");
+  rec_type_list->append("INT32_(" + to_string(xi_block_size) + ")");
+  rec_ptr_list->append(vec_lcalc);
+  rec_name_list->append("VEC_ARG");
+  rec_type_list->append("FLOAT64_(" + to_string(2 * xi_block_size) + ")");
+  rec_ptr_list->append(vec_arg);
   rec_name_list->append("VEC_VK");
   rec_type_list->append("FLOAT64_(" + to_string(xi_block_size) + ")");
   rec_ptr_list->append(vec_vk);
@@ -5543,7 +6100,6 @@ int SphereOutputInfo::write_hdf5(const std::string &file_name) {
 int SphereOutputInfo::write_legacy(const std::string &file_name) {
   const dcomplex cc0 = 0.0 + I * 0.0;
   int result = 0;
-  int nks = _num_thetas * _num_phis;
   FILE *p_outfile = fopen(file_name.c_str(), "w");
   if (p_outfile != NULL) {
     if (vec_jxi[0] == 1) {
@@ -5590,8 +6146,9 @@ int SphereOutputInfo::write_legacy(const std::string &file_name) {
 	fprintf(p_outfile, "  STOP IN DME\n");
 	fprintf(
 	  p_outfile, "  AT %1d LCALC=%3d TOO SMALL WITH ARG=%15.7lE+i(%15.7lE)\n",
-	  (int)vec_ier[jxi], lcalc, real(arg), imag(arg)
+	  (int)vec_jer[jxi], vec_lcalc[jxi], real(vec_arg[jxi]), imag(vec_arg[jxi])
 	);
+	continue; // A failed scale has no results: the other scales follow.
       }
       for (int ci = 0; ci < configurations; ci++) {
 	int cindex = jxi * configurations + ci;
@@ -5650,8 +6207,6 @@ int SphereOutputInfo::write_legacy(const std::string &file_name) {
 	for (int jph = 0; jph < _num_phi; jph++) {
 	  for (int jths = 0; jths < _num_thetas; jths++) {
 	    for (int jphs = 0; jphs < _num_phis; jphs++) {
-	      int dir_index = ndirs * jxi + done_dirs;
-	      bool goto190 = (nks == 1) && ((jxi > 0) || (jth > 0) || (jph > 0));
 	      fprintf(
 		p_outfile, "********** JTH =%3d, JPH =%3d, JTHS =%3d, JPHS =%3d ********************\n",
 		jth + 1, jph + 1, jths + 1, jphs + 1
@@ -5795,8 +6350,16 @@ int SphereOutputInfo::mpireceive(const mixMPI *mpidata, int pid) {
       // Receive vectors of single values per scale
       MPI_Recv(&chunk_size, 1, MPI_INT32_T, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       offset = xi1 - _first_xi;
+      // The data of the directions come from a block with a scale computed
+      // without errors (see copy_direction_data()): they are received last.
+      const bool had_directions = has_computed_scale(vec_jxi, vec_ier, xi_block_size);
       MPI_Recv(vec_jxi + offset, chunk_size, MPI_INT32_T, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_ier + offset, chunk_size, MPI_SHORT, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+      MPI_Recv(vec_jer + offset, chunk_size, MPI_SHORT, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+      MPI_Recv(vec_lcalc + offset, chunk_size, MPI_INT32_T, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+      MPI_Recv(vec_arg + offset, chunk_size, MPI_C_DOUBLE_COMPLEX, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+      const bool take_directions = !had_directions
+        && has_computed_scale(vec_jxi + offset, vec_ier + offset, chunk_size);
       MPI_Recv(vec_vk + offset, chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_xi + offset, chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       if (nsph != 1) {
@@ -5845,6 +6408,7 @@ int SphereOutputInfo::mpireceive(const mixMPI *mpidata, int pid) {
       MPI_Recv(vec_dir_fx + offset, chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_dir_fy + offset, chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
       MPI_Recv(vec_dir_fz + offset, chunk_size, MPI_DOUBLE, pid, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+      receive_direction_data(*this, pid, take_directions);
     }  else {
       MPI_Send(&result, 1, MPI_INT32_T, pid, 10, MPI_COMM_WORLD);
     }
@@ -5885,6 +6449,9 @@ int SphereOutputInfo::mpisend(const mixMPI *mpidata) {
       MPI_Send(&xi_block_size, 1, MPI_INT32_T, 0, 10, MPI_COMM_WORLD);
       MPI_Send(vec_jxi, xi_block_size, MPI_INT32_T, 0, 10, MPI_COMM_WORLD);
       MPI_Send(vec_ier, xi_block_size, MPI_SHORT, 0, 10, MPI_COMM_WORLD);
+      MPI_Send(vec_jer, xi_block_size, MPI_SHORT, 0, 10, MPI_COMM_WORLD);
+      MPI_Send(vec_lcalc, xi_block_size, MPI_INT32_T, 0, 10, MPI_COMM_WORLD);
+      MPI_Send(vec_arg, xi_block_size, MPI_C_DOUBLE_COMPLEX, 0, 10, MPI_COMM_WORLD);
       MPI_Send(vec_vk, xi_block_size, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
       MPI_Send(vec_xi, xi_block_size, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
       if (nsph != 1) {
@@ -5933,6 +6500,7 @@ int SphereOutputInfo::mpisend(const mixMPI *mpidata) {
       MPI_Send(vec_dir_fx, chunk_size, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
       MPI_Send(vec_dir_fy, chunk_size, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
       MPI_Send(vec_dir_fz, chunk_size, MPI_DOUBLE, 0, 10, MPI_COMM_WORLD);
+      send_direction_data(*this);
     }
   }
   return result;
@@ -5954,15 +6522,22 @@ TrappingOutputInfo::TrappingOutputInfo(
   vec_x = new double[_nxv];
   vec_y = new double[_nyv];
   vec_z = new double[_nzv];
+  // JFT <= 0: forces (CSF); JFT >= 0: torques (CST), as in LFFFT and the writers.
+  vec_csf1 = NULL;
+  vec_csf2 = NULL;
+  vec_csf3 = NULL;
+  vec_cst1 = NULL;
+  vec_cst2 = NULL;
+  vec_cst3 = NULL;
   if (_jft <= 0) {
-    vec_cst1 = new double[ntot];
-    vec_cst2 = new double[ntot];
-    vec_cst3 = new double[ntot];
-  }
-  if (_jft >= 0) {
     vec_csf1 = new double[ntot];
     vec_csf2 = new double[ntot];
     vec_csf3 = new double[ntot];
+  }
+  if (_jft >= 0) {
+    vec_cst1 = new double[ntot];
+    vec_cst2 = new double[ntot];
+    vec_cst3 = new double[ntot];
   }
   _nkv = 0;
   _lmode = 0;
@@ -5981,16 +6556,12 @@ TrappingOutputInfo::~TrappingOutputInfo() {
   delete[] vec_x;
   delete[] vec_y;
   delete[] vec_z;
-  if (_jft <= 0) {
-    delete[] vec_cst1;
-    delete[] vec_cst2;
-    delete[] vec_cst3;
-  }
-  if (_jft >= 0) {
-    delete[] vec_csf1;
-    delete[] vec_csf2;
-    delete[] vec_csf3;
-  }
+  delete[] vec_csf1;
+  delete[] vec_csf2;
+  delete[] vec_csf3;
+  delete[] vec_cst1;
+  delete[] vec_cst2;
+  delete[] vec_cst3;
 }
 
 long TrappingOutputInfo::get_size(
@@ -6179,10 +6750,12 @@ int TrappingOutputInfo::write_hdf5(const std::string &file_name) {
 }
 
 int TrappingOutputInfo::write_legacy(const std::string &output) {
-  int result = 0;
   string cur_file_name = output + "grid_scale.txt";
   FILE *p_outfile1 = fopen(cur_file_name.c_str(), "w"), *p_outfile2 = NULL;
-  if (p_outfile1 != NULL) {
+  if (p_outfile1 == NULL) {
+    throw OutputError("could not write the output file \"" + cur_file_name + "\"");
+  }
+  {
     for (int i = 0; i < _nxv; i++) {
       double x = vec_x[i];
       if (_nxv - i == i + 1) {
@@ -6198,12 +6771,24 @@ int TrappingOutputInfo::write_legacy(const std::string &output) {
       fprintf(p_outfile1, "  %24.16lE\n", x);      
     }
     fclose(p_outfile1);
-  } else
-    result += 1;
-  cur_file_name = output + "force_cs.txt";
-  if (_jft <= 0) p_outfile1 = fopen(cur_file_name.c_str(), "w");
-  cur_file_name = output + "torque_cs.txt";
-  if (_jft >= 0) p_outfile2 = fopen(cur_file_name.c_str(), "w");
+  }
+  // JFT <= 0: forces; JFT >= 0: torques (only the files of the selection are open).
+  p_outfile1 = NULL;
+  if (_jft <= 0) {
+    cur_file_name = output + "force_cs.txt";
+    p_outfile1 = fopen(cur_file_name.c_str(), "w");
+    if (p_outfile1 == NULL) {
+      throw OutputError("could not write the output file \"" + cur_file_name + "\"");
+    }
+  }
+  if (_jft >= 0) {
+    cur_file_name = output + "torque_cs.txt";
+    p_outfile2 = fopen(cur_file_name.c_str(), "w");
+    if (p_outfile2 == NULL) {
+      if (p_outfile1 != NULL) fclose(p_outfile1);
+      throw OutputError("could not write the output file \"" + cur_file_name + "\"");
+    }
+  }
   for (int iz475 = 0; iz475 < nzv; iz475++) {
     for (int iy475 = 0; iy475 < nyv; iy475++) {
       for (int ix475 = 0; ix475 < nxv; ix475++) {
@@ -6256,8 +6841,8 @@ int TrappingOutputInfo::write_legacy(const std::string &output) {
       }
     }
   }
-  fclose(p_outfile1);
-  fclose(p_outfile2);
+  if (p_outfile1 != NULL) fclose(p_outfile1);
+  if (p_outfile2 != NULL) fclose(p_outfile2);
   return 0;
 }
 // >>> END OF TrappingOutputInfo CLASS IMPLEMENTATION <<<

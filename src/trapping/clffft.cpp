@@ -88,6 +88,10 @@
 #include "../include/resources.h"
 #endif
 
+#ifndef INCLUDE_TRAPPING_H_
+#include "../include/trapping.h"
+#endif
+
 #ifdef USE_NVTX
 #include <nvtx3/nvToolsExt.h>
 #endif
@@ -99,39 +103,80 @@ using namespace std;
 static int lffft_input_line = 0;
 //! \endcond
 
-/*! \brief C++ implementation of LFFFT, without the input error handling.
+/*! \brief Read the input file of LFFFT, without the input error handling.
  *
  *  \param data_file: `string` Name of the input data file.
- *  \param output_path: `string` Directory to write the output files in.
+ *  \return settings: `LffftSettings` The settings of the LFFFT stage.
  */
-static void lffft_unguarded(string data_file, string output_path);
+static LffftSettings lffft_read_unguarded(string data_file);
 
-/*! \brief C++ implementation of LFFFT
- *
- *  Malformed values in the input file are reported as a `ParseError` that
- *  names the file and the line.
- *
- *  \param data_file: `string` Name of the input data file.
- *  \param output_path: `string` Directory to write the output files in.
- */
-void lffft(string data_file, string output_path) {
+LffftSettings lffft_read_settings(std::string data_file) {
+  LffftSettings settings;
   lffft_input_line = 0;
-  parse_guarded(data_file, lffft_input_line, [&]() { lffft_unguarded(data_file, output_path); });
+  parse_guarded(data_file, lffft_input_line, [&]() { settings = lffft_read_unguarded(data_file); });
+  return settings;
 }
 
-static void lffft_unguarded(string data_file, string output_path) {
+static LffftSettings lffft_read_unguarded(string data_file) {
+  LffftSettings settings;
+  int num_lines = 0;
+  string *file_lines = load_file(data_file, &num_lines);
+  regex re = regex("-?[0-9]+");
+  smatch m;
+  string str_target = checked_line(file_lines, num_lines, 0, data_file, lffft_input_line);
+  for (int mi = 0; mi < 3; mi++) {
+    regex_search(str_target, m, re);
+    if (mi == 0) settings.jft = stoi(m.str());
+    else if (mi == 1) settings.jss = stoi(m.str());
+    else if (mi == 2) settings.jtw = stoi(m.str());
+    str_target = m.suffix().str();
+  } // mi loop
+  int last_read_line = 2; // skip the end-of-data code
+  settings.host_ram_gb = 0.0;
+  settings.memory_policy = MEMORY_POLICY_STOP;
+  // Parse runtime options.
+  while (last_read_line < num_lines) {
+    bool is_parsed = false;
+    string str_target = checked_line(file_lines, num_lines, last_read_line++, data_file, lffft_input_line);
+    if (str_target.size() > 14 && str_target.substr(0, 14).compare("MEMORY_POLICY=") == 0) {
+      settings.memory_policy = parse_memory_policy(str_target.substr(14));
+      is_parsed = true;
+    }
+    if (str_target.size() > 12) {
+      if (str_target.substr(0, 12).compare("HOST_RAM_GB=") == 0) {
+	settings.host_ram_gb = (double)stod(str_target.substr(12, str_target.length()));
+	is_parsed = true;
+      }
+    }
+    if (!is_parsed) {
+      if (str_target.size() > 0) {
+	if (str_target.substr(0, 1).compare("#") != 0) {
+	  // ERROR: found an unrecognized option that is not marked as comment
+	  delete[] file_lines;
+	  throw(UnrecognizedConfigurationException("unrecognized option \"" + str_target + "\""));
+	}
+      }
+    }
+  }
+  delete[] file_lines;
+  return settings;
+}
+
+void lffft(const LffftSettings& settings, std::string field_file, std::string output_path, Logger *time_logger) {
 #ifdef USE_NVTX
   nvtxRangePush("Running lffft()");
 #endif
   chrono::time_point<chrono::high_resolution_clock> t_start = chrono::high_resolution_clock::now();
   chrono::duration<double> elapsed;
-  const dcomplex uim = 0.0 + 1.0 * I;
-  const double sq2i = 1.0 / sqrt(2.0);
-  const dcomplex sq2iti = sq2i * uim;
 
   char buffer[256];
   string message = "INIT";
   Logger logger(LOG_INFO);
+  // Messages that also go to the timing log (sizes, memory, times).
+  auto log_timing = [&](const string& text) {
+    logger.log(text);
+    if (time_logger != NULL) time_logger->log("LFFFT: " + text);
+  };
   fstream tlfff, tlfft;
   double ****zpv = NULL;
   dcomplex *ac = NULL, *ws = NULL, *wsl = NULL;
@@ -146,49 +191,16 @@ static void lffft_unguarded(string data_file, string output_path) {
   CIL *cil = new CIL();
   CCR *ccr = new CCR();
 
-  int num_lines = 0;
-  string *file_lines = load_file(data_file, &num_lines);
-  regex re = regex("-?[0-9]+");
-  smatch m;
-  string str_target = checked_line(file_lines, num_lines, 0, data_file, lffft_input_line);
-  for (int mi = 0; mi < 3; mi++) {
-    regex_search(str_target, m, re);
-    if (mi == 0) jft = stoi(m.str());
-    else if (mi == 1) jss = stoi(m.str());
-    else if (mi == 2) jtw = stoi(m.str());
-    str_target = m.suffix().str();
-  } // mi loop
-  int last_read_line = 2; // skip the end-of-data code
-  double host_ram_gb = 0.0;
-  short memory_policy = MEMORY_POLICY_STOP;
-  // Parse runtime options.
-  while (last_read_line < num_lines) {
-    bool is_parsed = false;
-    string str_target = checked_line(file_lines, num_lines, last_read_line++, data_file, lffft_input_line);
-    if (str_target.size() > 14 && str_target.substr(0, 14).compare("MEMORY_POLICY=") == 0) {
-      memory_policy = parse_memory_policy(str_target.substr(14));
-      is_parsed = true;
-    }
-    if (str_target.size() > 12) {
-      if (str_target.substr(0, 12).compare("HOST_RAM_GB=") == 0) {
-	host_ram_gb = (double)stod(str_target.substr(12, str_target.length()));
-	is_parsed = true;
-      }
-    }
-    if (!is_parsed) {
-      if (str_target.size() > 0) {
-	if (str_target.substr(0, 1).compare("#") != 0) {
-	  // ERROR: found an unrecognized option that is not marked as comment
-	  throw(UnrecognizedConfigurationException("[ERROR] unrecognized option \"" + str_target + "\"!\n"));
-	}
-      }
-    }
-  }
+  jft = settings.jft;
+  jss = settings.jss;
+  jtw = settings.jtw;
+  const double host_ram_gb = settings.host_ram_gb;
+  const short memory_policy = settings.memory_policy;
   string ttms_name = output_path + "/c_TTMS.hd5";
   // fstream ttms;
   // ttms.open(ttms_name, ios::in | ios::binary);
   // if (ttms.is_open()) {
-  check_input_file(ttms_name, "T-matrix (written by a previous np_sphere or np_cluster run)");
+  check_input_file(ttms_name, "T-matrix (written by a previous np_sphere, np_cluster or np_inclusion run)");
   TransitionMatrix *ttms = TransitionMatrix::from_binary(ttms_name, "HDF5");
   if (ttms == NULL)
     throw(InputError("could not load the T-matrix file \"" + ttms_name + "\""));
@@ -220,7 +232,7 @@ static void lffft_unguarded(string data_file, string output_path) {
     //   ttms.read(reinterpret_cast<char *>(&vimag), sizeof(double));
     //   tms[i][2] = vreal + vimag * I;
     //} // i loop
-    throw(UnrecognizedConfigurationException("[ERROR] T-matrix with IS>=2222 not supported!\n"));
+    throw(UnrecognizedConfigurationException("T-matrix with IS>=2222 not supported"));
   } else if (is >= 1111) { // label 125
     tmsm = new dcomplex[le]();
     tmse = new dcomplex[le]();
@@ -261,15 +273,17 @@ static void lffft_unguarded(string data_file, string output_path) {
     // ttms.read(reinterpret_cast<char *>(&vint), sizeof(int));
     // cil->mxmpo = vint;
     // cil->mxim = vint * 2 - 1;
-    throw(UnrecognizedConfigurationException("[ERROR] T-matrix with IS<0 not supported!\n"));
+    throw(UnrecognizedConfigurationException("T-matrix with IS<0 not supported"));
   }
   // label 150
   // ttms.close();
   delete ttms;
   TFRFME *tfrfme = NULL;
   string binary_name;
-  if (jss != 1) binary_name = output_path + "/c_TFRFME.hd5";
+  if (jss != 1) binary_name = field_file;
   else binary_name = output_path + "/c_TWS";
+  // np_trapping checked the file before FRFME (or FRFME wrote it).
+  check_input_file(binary_name, "field expansion");
   tfrfme = TFRFME::from_binary(binary_name, "HDF5");
   if (tfrfme != NULL) {
     int lmode, lm, nkv, nxv, nyv, nzv;
@@ -285,10 +299,16 @@ static void lffft_unguarded(string data_file, string output_path) {
     double *_yv = tfrfme->get_y();
     double *_zv = tfrfme->get_z();
     // The FRFME data are already loaded: check the output.
-    check_host_memory(
-      TrappingOutputInfo::get_size(jft, jss, nxv, nyv, nzv), "the trapping output data",
-      host_ram_gb, memory_policy, &logger
+    const long field_size = TFRFME::get_size(lm, nkv, nxv, nyv, nzv);
+    const long output_size = TrappingOutputInfo::get_size(jft, jss, nxv, nyv, nzv);
+    sprintf(
+      buffer, "field expansion \"%s\": lm = %d, nkv = %d, grid %d x %d x %d (%.2lg MB)\n",
+      binary_name.c_str(), lm, nkv, nxv, nyv, nzv, 1.0 * field_size / 1024.0 / 1024.0
     );
+    log_timing(string(buffer));
+    sprintf(buffer, "T-matrix order le = %d; trapping output data: %.2lg MB\n", le, 1.0 * output_size / 1024.0 / 1024.0);
+    log_timing(string(buffer));
+    check_host_memory(output_size, "the trapping output data", host_ram_gb, memory_policy, &logger);
     TrappingOutputInfo *toi = new TrappingOutputInfo(jft, jss, jtw, nxv, nyv, nzv);
     if (lm >= le) {
       vk = tfrfme->vk;
@@ -300,7 +320,6 @@ static void lffft_unguarded(string data_file, string output_path) {
 	spd = tfrfme->spd;
 	frsh = tfrfme->frsh;
 	exril = tfrfme->exril;
-	bool goto160 = false;
 	if (jft <= 0) {
 	  zpv = new double***[le];
 	  for (int zi = 0; zi < le; zi++) {
@@ -336,10 +355,9 @@ static void lffft_unguarded(string data_file, string output_path) {
 	    for (int i = 0; i < nzv; i++) {
 	      toi->vec_z[i] = _zv[i];
 	    }
-	      if (jft < 0) goto160 = true;
 	  }
 	}
-	// label 155
+	// label 155 (with JFT < 0 the FORTRAN code goes to 160: label 155 has no code here)
 	// label 160
 	const int nlmm = lm * (lm + 2);
 	const int nlmmt = nlmm + nlmm;
@@ -350,22 +368,23 @@ static void lffft_unguarded(string data_file, string output_path) {
 	  for (int iy475 = 0; iy475 < nyv; iy475++) {
 	    for (int ix475 = 0; ix475 < nxv; ix475++) {
 	      int out_index = nyv * nxv * iz475 + nxv * iy475 + ix475;
-	      for (int i = 0; i < nlmmt; i++) {
-		int row = i;
-		int col = (nyv * nxv * iz475) + (nxv * iy475) + ix475;
-		dcomplex value = tfrfme->vec_wsum[nrvc * row + col];
-		if (lm <= le) {
-		  ws[i] = value;
-		} else { // label 170
-		  wsl[i] = value;
-		  for (int i175 = 0; i175 < cil->nlem; i175++) {
-		    int ie = i175 + cil->nlem;
-		    int iel = i175 + nlmm;
-		    ws[i175] = wsl[i175];
-		    ws[ie] = wsl[iel];
-		  } // i175 loop
-		}
-	      } // i loop
+	      const int col = (nyv * nxv * iz475) + (nxv * iy475) + ix475;
+	      if (lm <= le) {
+		for (int i = 0; i < nlmmt; i++) ws[i] = tfrfme->vec_wsum[nrvc * i + col];
+	      } else { // label 170
+		// The field has more orders than the T-matrix: keep the electric
+		// and the magnetic coefficients of the orders up to LE (the
+		// coefficients are stored as all the electric ones, then all the
+		// magnetic ones). The copy was inside the loop over the field
+		// coefficients, and so repeated nlmmt times at every grid point.
+		for (int i = 0; i < nlmmt; i++) wsl[i] = tfrfme->vec_wsum[nrvc * i + col];
+		for (int i175 = 0; i175 < cil->nlem; i175++) {
+		  int ie = i175 + cil->nlem;
+		  int iel = i175 + nlmm;
+		  ws[i175] = wsl[i175];
+		  ws[ie] = wsl[iel];
+		} // i175 loop
+	      }
 	      // label 180
 	      if (is != 2222) {
 		if (is != 1111) {
@@ -445,14 +464,14 @@ static void lffft_unguarded(string data_file, string output_path) {
 	  } // iy475 loop
 	} // iz475 loop
       } else { // vk != vks || exri != exris
-	message = "[ERROR] T-matrix mismatch!\n";
-	if (vk != vks) message = "[ERROR] calculation wavelength not matching T-matrix wavelength!\n";
-	else if (exri != exris) message = "[ERROR] external medium not matching T-matrix external medium!\n";
+	message = "T-matrix mismatch";
+	if (vk != vks) message = "the wavelength of the field does not match the one of the T-matrix";
+	else if (exri != exris) message = "the external medium of the field does not match the one of the T-matrix";
 	throw(UnrecognizedConfigurationException(message));
       }
     } else { // lm < le: ERROR!
-      message = "[ERROR] calculation order " + to_string(lm) + " smaller than T-matrix order "
-	+ to_string(le) + "!\n";
+      message = "the order of the field (" + to_string(lm) + ") is smaller than the order of the T-matrix ("
+	+ to_string(le) + ")";
       throw(UnrecognizedConfigurationException(message));
     }
     check_output_file(output_path + "/c_LFFFT.hd5", "output file");
@@ -461,7 +480,7 @@ static void lffft_unguarded(string data_file, string output_path) {
     delete tfrfme;
     delete toi;
   } else {
-    printf("[ERROR] could not open binary input file %s.\n", binary_name.c_str());
+    throw InputError("could not read the field expansion file \"" + binary_name + "\"");
   }
   
   // Clean up memory
@@ -499,10 +518,9 @@ static void lffft_unguarded(string data_file, string output_path) {
   }
   delete cil;
   delete ccr;
-  delete[] file_lines;
   elapsed = chrono::high_resolution_clock::now() - t_start;
-  message = "LFFT took " + to_string(elapsed.count()) + "s.\n";
-  logger.log(message);
+  message = "LFFFT took " + to_string(elapsed.count()) + "s.\n";
+  log_timing(message);
 #ifdef USE_NVTX
   nvtxRangePop();
 #endif

@@ -58,6 +58,14 @@ void check_inversion_mode(short invert_mode);
  * available, and by LU decomposition for the modes that only MAGMA
  * implements).
  *
+ * With `USE_QUADRUPLE=1` (`rs.use_quad_precision`, in builds that define
+ * `ENABLE_QUADS`), the matrix is inverted in double-double precision on the
+ * OpenMP device `target_device` (`invert_matrix_omp()`), whatever the
+ * inversion mode and the refinement setting, and the inverse is rounded to
+ * double precision. Without a usable device, or if it fails, the device
+ * policy decides as above, and `USE_CPU_FALLBACK` inverts the matrix on the
+ * CPU in double precision.
+ *
  * \param mat: `complex double **` The matrix to be inverted (must be a square matrix).
  * \param size: `np_int` The size of the matrix (i.e. the number of its rows or columns).
  * \param ier: `int &` Reference to an integer variable for returning a result flag.
@@ -67,6 +75,7 @@ void check_inversion_mode(short invert_mode);
  * \param target_device: `int` ID of target GPU, or -1 to use the CPU (defaults to 0).
  * \param rs: `const RuntimeSettings &` Runtime options instance (optional).
  * \throws DeviceError If the GPU fails and the device policy is `STOP`.
+ * \throws MemoryError If the host copy of the double-double inversion cannot be allocated.
  */
 void invert_matrix(dcomplex **mat, np_int size, int &ier, const string& output_path, int jxi488, np_int max_size=0, int target_device=0, const RuntimeSettings& rs=RuntimeSettings());
 

@@ -20,7 +20,7 @@
  * \ingroup kernels
  */
 
-#include <cstring>
+#include <vector>
 
 #ifndef INCLUDE_TYPES_H_
 #include "../include/types.h"
@@ -469,6 +469,9 @@ void cms(dcomplex *am, ParticleDescriptor *c1) {
   const int nsphmo = nsph - 1;
   const int lmtpo = c1->lmtpo;
   const dcomplex cc0 = 0.0 + I * 0.0;
+  // Work array of ghit(), which fills it at each call.
+  std::vector<double> rac3j_buffer(lmtpo);
+  double *rac3j = rac3j_buffer.data();
 
 #pragma omp parallel for
   for (np_int iter = 0; iter < size; iter++)
@@ -501,7 +504,6 @@ void cms(dcomplex *am, ParticleDescriptor *c1) {
 	    double rsh = ((l2 + l1) % 2 == 0) ? 1.0 : -1.0;
 	    double rsk = -rsh;
 	    for (int im2 = 1; im2 <= l2tpo; im2++) {
-	      double rac3j[lmtpo];
 	      int m2 = im2 - l2po;
 	      int ilm2 = il2 + m2;
 	      int ilm2e = ilm2 + ndi;
@@ -1251,7 +1253,7 @@ void pcros(double vk, double exri, ParticleDescriptor *c1) {
   nvtxRangePush("whole pcros");
 #endif
   const dcomplex cc0 = 0.0 + 0.0 * I;
-  dcomplex sump, sum1, sum2, sum3, sum4, am, amp, cc, csam;
+  dcomplex sump, sum1, sum2, sum3, sum4, cc, csam;
   const double exdc = exri * exri;
   double ccs = 1.0 / (vk * vk);
   double cccs = ccs / exdc;
@@ -1259,7 +1261,6 @@ void pcros(double vk, double exri, ParticleDescriptor *c1) {
   const double pi4sq = 64.0 * acos(0.0) * acos(0.0);
   double cfsq = 4.0 / (pi4sq *ccs * ccs);
   const int nlemt = c1->nlem + c1->nlem;
-  int jpo = 2;
   dcomplex *vec_am0m = c1->am0m[0];
   dcomplex *vec_w = c1->w[0];
 #ifdef USE_NVTX
@@ -1313,7 +1314,6 @@ void pcros(double vk, double exri, ParticleDescriptor *c1) {
     c1->sac[jpo][ipo18] = csam * sum4;
   } // ipo18 loop
   int i = 0;
-  dcomplex * &vint =  c1->vint;
 #ifdef USE_NVTX
   nvtxRangePush("pcros loop 2");
 #endif

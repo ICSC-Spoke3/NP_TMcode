@@ -149,21 +149,42 @@ void sphere(const string& config_file, const string& data_file, const string& ou
     // Until the configuration is sent to the other MPI processes, they wait
     // for it: a problem found here is reported to them before stopping.
     bool setup_shared = false;
+    // Whether this run wrote the copies of the scatterer configuration,
+    // removed if the set-up fails (see remove_setup_outputs()).
+    bool setup_files_written = false;
     try {
-    logger->log("making legacy configuration...");
+    logger->log("making legacy configuration...\n");
     ScattererConfiguration *sconf = NULL;
     sconf = ScattererConfiguration::from_dedfb(config_file);
     sconf->write_formatted(output_path + "/c_OEDFB");
     sconf->write_binary(output_path + "/c_TEDF");
     sconf->write_binary(output_path + "/c_TEDF.hd5", "HDF5");
+    setup_files_written = true;
     GeometryConfiguration *gconf = NULL;
     gconf = GeometryConfiguration::from_legacy(data_file);
+    // Scales whose calculation failed, or whose results contain NaN or
+    // infinite values, in all the processes: the run stops after writing
+    // the outputs if there are any.
+    int failed_scales = 0;
+    int nonfinite_scales = 0;
+    int number_of_scales = sconf->number_of_scales;
     int s_nsph = sconf->number_of_spheres;
     int nsph = gconf->number_of_spheres;
-    int configurations = sconf->configurations;
-    logger->log(" done.\n");
+    logger->log("legacy configuration done.\n");
     // Sanity check on number of sphere consistency, should always be verified
     if (s_nsph == nsph) {
+      // np_sphere computes one sphere (same rule and message as
+      // _build_model() in nptm_model.py).
+      if (nsph != 1) {
+        throw UnrecognizedConfigurationException(
+          "np_sphere computes a single sphere: the number of spheres must be 1 ("
+          + to_string(nsph) + " given)!"
+        );
+      }
+      // The checks of model_maker.py on the input files.
+      check_model(sconf, gconf, false, logger);
+      // The output arrays must fit the range of int (see check_size_limits()).
+      SphereOutputInfo::check_size_limits(sconf, gconf);
       // Memory requirements of MPI process 0, which also stores the results
       // of all the scales: the full output, one iteration data instance per
       // thread and the one-scale output of each thread other than thread 0.
@@ -220,17 +241,13 @@ void sphere(const string& config_file, const string& data_file, const string& ou
 	sid->c1->gcs += sid->c1->gcsv[iogi - 1];
       }
       thdps(gconf->l_max, sid->zpv);
-      double exdc = sconf->exdc;
-      double exri = sqrt(exdc);
 
-      int imode = 10;
 
       if (sconf->idfc < 0) {
 	sid->vk = sid->xip * sid->wn;
 	p_output->vec_vk[0] = sid->vk;
       }
 
-      int jer = 0;
 
       share_setup_status(mpidata, 0);
 
@@ -243,13 +260,12 @@ void sphere(const string& config_file, const string& data_file, const string& ou
 	sconf->mpibcast(mpidata);	    
 	sid->mpibcast(mpidata);
 	p_sa->mpibcast(mpidata);
-	int send_barrier = MPI_Barrier(MPI_COMM_WORLD);
+	MPI_Barrier(MPI_COMM_WORLD);
       }
 #endif
       // Create this variable and initialise it with a default here, so that it is defined anyway, with or without OpenMP support enabled
       int ompnumthreads = 1;
       // this is for MPI process 0 (or even if we are not using MPI at all)
-      int myjxi488startoffset = 0;
       int myMPIstride = ompnumthreads;
       int myMPIblock = ompnumthreads;
       SphereOutputInfo **p_outarray = NULL;
@@ -342,7 +358,14 @@ void sphere(const string& config_file, const string& data_file, const string& ou
 		  p_output_2 = new SphereOutputInfo(sconf, gconf, mpidata, myjxi488, 1);
 		  p_outarray[myompthread] = p_output_2;
 		}
-		int jer = sphere_jxi488_cycle(myjxi488 - 1, sconf, gconf, p_sa, sid_2, p_output_2, output_path, tmatrix);
+		// A failed scale is marked in the output; a scale with non-finite
+		// results is written, with a warning.
+		if (sphere_jxi488_cycle(myjxi488 - 1, sconf, gconf, p_sa, sid_2, p_output_2, output_path, tmatrix) != 0) {
+		  loop_errors.scale_failed();
+		} else if (p_output_2->has_nonfinite_results(myjxi488)) {
+		  loop_errors.scale_nonfinite();
+		  logger->log("scale " + to_string(myjxi488) + ": the results contain NaN or infinite values.\n", LOG_WARN);
+		}
 	      } else {
 		if (myompthread > 0) {
 		  // If there is no input for this thread, mark to skip.
@@ -378,7 +401,7 @@ void sphere(const string& config_file, const string& data_file, const string& ou
 		// get the data from process rr by receiving it in total memory structure
 		p_outarray[0]->mpireceive(mpidata, rr);
 		
-		int test = MPI_Barrier(MPI_COMM_WORLD);
+		MPI_Barrier(MPI_COMM_WORLD);
 	      }
 	    }
 #endif
@@ -402,6 +425,10 @@ void sphere(const string& config_file, const string& data_file, const string& ou
       delete p_sa;
       // Stop here if a thread of any process failed: no partial output files.
       loop_errors.rethrow(loop_status);
+      // The scales whose calculation failed are marked in the outputs; those
+      // with non-finite results are written with their values.
+      failed_scales = loop_errors.agree_failed_scales(mpidata);
+      nonfinite_scales = loop_errors.agree_nonfinite_scales(mpidata);
       // Only MPI process 0 writes the T-matrix (all the processes take part).
       TransitionMatrix::write_from_main_process(mpidata, tmatrix, output_path);
       delete tmatrix;
@@ -419,15 +446,20 @@ void sphere(const string& config_file, const string& data_file, const string& ou
     }
     delete sconf;
     delete gconf;
+    // Stop, after writing the outputs, if the calculation of some scales
+    // failed or gave non-finite results.
+    ScaleLoopErrors::stop_on_failed_scales(failed_scales, nonfinite_scales, number_of_scales, mpidata);
     } catch (NptmError &ex) {
       if (!setup_shared) {
 	share_setup_status(mpidata, ex.exit_code());
 	ex.set_all_processes();
+	remove_setup_outputs(output_path, setup_files_written, NULL, "");
       }
       throw;
     } catch (const std::bad_alloc &ex) {
       if (!setup_shared) {
 	share_setup_status(mpidata, NPTM_EXIT_MEMORY);
+	remove_setup_outputs(output_path, setup_files_written, NULL, "");
 	MemoryError error(
 	  "a memory allocation failed while preparing the calculation: reduce the model "
 	  "size or the number of OpenMP threads, or use a node with more memory"
@@ -437,7 +469,10 @@ void sphere(const string& config_file, const string& data_file, const string& ou
       }
       throw;
     } catch (const std::exception &ex) {
-      if (!setup_shared) share_setup_status(mpidata, NPTM_EXIT_INTERNAL);
+      if (!setup_shared) {
+	share_setup_status(mpidata, NPTM_EXIT_INTERNAL);
+	remove_setup_outputs(output_path, setup_files_written, NULL, "");
+      }
       throw;
     }
   } // end of instruction block for MPI process 0
@@ -454,7 +489,7 @@ void sphere(const string& config_file, const string& data_file, const string& ou
     ScattererConfiguration *sconf = new ScattererConfiguration(mpidata);
     SphereIterationData *sid = new SphereIterationData(mpidata, device_count);
     ScatteringAngles *p_sa = new ScatteringAngles(mpidata);
-    int recv_barrier = MPI_Barrier(MPI_COMM_WORLD);
+    MPI_Barrier(MPI_COMM_WORLD);
     
     // Create this variable and initialise it with a default here, so that it is defined anyway, with or without OpenMP support enabled
     int ompnumthreads = 1;
@@ -466,7 +501,6 @@ void sphere(const string& config_file, const string& data_file, const string& ou
     int loop_status = 0;
     int myjxi488startoffset;
     int myMPIstride = ompnumthreads;
-    int myMPIblock = ompnumthreads;
 
 #pragma omp parallel
     {
@@ -532,7 +566,14 @@ void sphere(const string& config_file, const string& data_file, const string& ou
 		p_output_2 = new SphereOutputInfo(sconf, gconf, mpidata, myjxi488, iterstodo);
 		p_outarray[0] = p_output_2;
 	      }
-	      int jer = sphere_jxi488_cycle(myjxi488 - 1, sconf, gconf, p_sa, sid_2, p_output_2, output_path, tmatrix);
+	      // A failed scale is marked in the output; a scale with non-finite
+	      // results is written, with a warning.
+	      if (sphere_jxi488_cycle(myjxi488 - 1, sconf, gconf, p_sa, sid_2, p_output_2, output_path, tmatrix) != 0) {
+	        loop_errors.scale_failed();
+	      } else if (p_output_2->has_nonfinite_results(myjxi488)) {
+	        loop_errors.scale_nonfinite();
+	        logger->log("scale " + to_string(myjxi488) + ": the results contain NaN or infinite values.\n", LOG_WARN);
+	      }
 	    } else {
 	      p_outarray[myompthread] = new SphereOutputInfo(1);
 	    }
@@ -558,7 +599,7 @@ void sphere(const string& config_file, const string& data_file, const string& ou
 	      delete p_outarray[0];
 	      p_outarray[0] = NULL;
 	    }
-	    int test = MPI_Barrier(MPI_COMM_WORLD);
+	    MPI_Barrier(MPI_COMM_WORLD);
 	  }
 	}
       } // ixi488: close strided loop running on MPI processes
@@ -576,9 +617,15 @@ void sphere(const string& config_file, const string& data_file, const string& ou
     delete gconf;
     // Stop here if a thread of any process failed.
     loop_errors.rethrow(loop_status);
+    // The scales whose calculation failed or gave non-finite results:
+    // process 0 reports them.
+    int failed_scales = loop_errors.agree_failed_scales(mpidata);
+    int nonfinite_scales = loop_errors.agree_nonfinite_scales(mpidata);
     // Only MPI process 0 writes the T-matrix (all the processes take part).
     TransitionMatrix::write_from_main_process(mpidata, tmatrix, output_path);
     delete tmatrix;
+    // Process 0 reports the scales whose calculation failed.
+    ScaleLoopErrors::stop_on_failed_scales(failed_scales, nonfinite_scales, 0, mpidata);
   } // End instructions block for MPI non-0 processes.
 #endif // MPI_VERSION
   delete logger;
@@ -598,6 +645,8 @@ int sphere_jxi488_cycle(
   int oindex = 0;
   int jxi = jxi488 + 1;
   int jxindex = jxi - oi->first_xi;
+  // The scale number is also stored for a failed scale (vec_ier marks it).
+  oi->vec_jxi[jxindex] = jxi;
   // this is now part of sid, so don't mess with it here, just copy it by reference
   bool &is_first_scale = sid->is_first_scale;
   //bool is_first_scale = (jxi == 1);
@@ -687,8 +736,15 @@ int sphere_jxi488_cycle(
     if (nsh % 2 == 0) sid->c1->dc0[ici] = exdc;
     dme(l_max, i, npnt, npntts, vkarg, exdc, exri, sid->c1, jer, lcalc, sid->arg);
     if (jer != 0) {
+      // The loop on scales counts the failure and goes on (see ScaleLoopErrors).
       oi->vec_ier[jxindex] = 1;
-      oi->lcalc = lcalc;
+      oi->vec_jer[jxindex] = (short)jer;
+      oi->vec_lcalc[jxindex] = lcalc;
+      oi->vec_arg[jxindex] = sid->arg;
+      logger->err(
+        "scale " + to_string(jxi) + ": STOP IN DME (error code " + to_string(jer)
+        + "), the scale is skipped.\n"
+      );
       delete logger;
       return jer;
     }
@@ -790,7 +846,6 @@ int sphere_jxi488_cycle(
       double thsl = sa->ths;
       double phsph = 0.0;
       for (int jths482 = 0; jths482 < sa->nths; jths482++) {
-	int jths = jths482 + 1;
 	double ths = thsl;
 	int icspnv = 0;
 	if (gconf->isam > 1) ths = th + thsca;
@@ -803,7 +858,6 @@ int sphere_jxi488_cycle(
 	}
 	double phs = sa->phs;
 	for (int jphs480 = 0; jphs480 < sa->nphs; jphs480++) {
-	  int jphs = jphs480 + 1;
 	  if (gconf->isam >= 1) {
 	    phs = ph + phsph;
 	    if (phs >= 360.0) phs -= 360.0;
@@ -870,7 +924,6 @@ int sphere_jxi488_cycle(
 	  sscr2(nsph, l_max, vk, exri, sid->c1);
 	  last_configuration = 0;
 	  for (int ns226 = 0; ns226 < nsph; ns226++) {
-	    int ns = ns226 + 1;
 	    oindex = jxindex * nsph * ndirs + nsph * done_dirs + ns226;
 	    oi->vec_dir_sas11[oindex] = sid->c1->sas[ns226][0][0];
 	    oi->vec_dir_sas21[oindex] = sid->c1->sas[ns226][1][0];
@@ -905,7 +958,6 @@ int sphere_jxi488_cycle(
   } // jth486 loop on azimuth
   // at the end of this iteration make sure to set is_first_scale to false, the next iteration will reinitialise _only_ if the order changes
   is_first_scale = 0;
-  oi->vec_jxi[jxindex] = jxi;
   logger->log("finished scale iteration " + to_string(jxi) + " of " + to_string(nxi) + ".\n");
   delete logger;
   return jer;
@@ -1280,7 +1332,6 @@ SphereIterationData::SphereIterationData(const mixMPI *mpidata, const int device
 }
 
 int SphereIterationData::mpibcast(const mixMPI *mpidata) {
-  int result = 0;
   // Broadcast child object
   c1->mpibcast(mpidata);
   

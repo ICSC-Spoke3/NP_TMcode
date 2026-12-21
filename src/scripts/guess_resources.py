@@ -219,7 +219,8 @@ def print_help():
     print("EDFB and GEOM must be valid NPTM_code configuration files.")
     print("The memory estimates are those that the programs log and  ")
     print("check; the runtime options of GEOM (USE_REFINEMENT,       ")
-    print("INVERSION, DEVICE_POLICY, HOST_RAM_GB, GPU_RAM_GB) apply. ")
+    print("INVERSION, USE_QUADRUPLE, DEVICE_POLICY, HOST_RAM_GB,     ")
+    print("GPU_RAM_GB) apply.                                        ")
     print("                                                          ")
     print("Valid options are:                                        ")
     print("--backend BACKEND     Inversion back end of the build:    ")
@@ -346,8 +347,11 @@ def print_resource_summary(model, config):
     print("INFO: estimates for a %s build, %d MPI process(es) per node, %d thread(s) each."%(
         backend, processes, threads))
     if (model['app'] != "SPHERE"):
-        print("INFO: refinement is %s; inversion mode is %s."%(
-            "on" if model['refine'] else "off", model['inv_mode']))
+        if (model['quad']):
+            print("INFO: matrices inverted on the GPU in double-double precision (USE_QUADRUPLE=1).")
+        else:
+            print("INFO: refinement is %s; inversion mode is %s."%(
+                "on" if model['refine'] else "off", model['inv_mode']))
         print("INFO: size of matrices to invert: %d x %d (%s)."%(
             needs['matrix_order'], needs['matrix_order'], gib(needs['matrix'])))
     print("INFO: iteration data require %s of RAM per thread."%gib(needs['iteration_data']))
@@ -423,6 +427,7 @@ def scan_model(edfb_name, geom_name):
         'refine': False,
         'inv_mode': "LU",
         'device_policy': "STOP",
+        'quad': False,
         'host_ram_gb': 0.0,
         'gpu_ram_gb': 0.0
     }
@@ -793,6 +798,8 @@ def scan_model(edfb_name, geom_name):
             model['refine'] = (int(option.split("=", 1)[1]) > 0)
         elif (option.startswith("INVERSION=")):
             model['inv_mode'] = option.split("=", 1)[1].strip()
+        elif (option.startswith("USE_QUADRUPLE=")):
+            model['quad'] = (int(option.split("=", 1)[1]) > 0)
         elif (option.startswith("DEVICE_POLICY=")):
             model['device_policy'] = option.split("=", 1)[1].strip()
         elif (option.startswith("HOST_RAM_GB=")):

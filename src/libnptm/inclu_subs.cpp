@@ -20,6 +20,8 @@
  * \ingroup kernels
  */
 
+#include <vector>
+
 #ifndef INCLUDE_TYPES_H_
 #include "../include/types.h"
 #endif
@@ -102,7 +104,9 @@ void incms(dcomplex **am, double enti, ParticleDescriptor *c1) {
   const dcomplex cc0 = 0.0 + I * 0.0;
   const int lmtpo = c1->lmtpo;
   dcomplex **at = c1->at;
-  double rac3j[lmtpo];
+  // Work array of ghit(), which fills it at each call.
+  std::vector<double> rac3j_buffer(lmtpo);
+  double *rac3j = rac3j_buffer.data();
   int nbl, i1;
   const int ndi = c1->ndi;
   const int ndit = ndi + ndi;
@@ -221,7 +225,6 @@ void incms(dcomplex **am, double enti, ParticleDescriptor *c1) {
 	int m2 = im2 - l2po;
 	int i2 = il2 + m2;
 	int j2 = il2 - m2;
-	int i2e = i2 + c1->nlem;
 	int j2e = j2 + c1->nlem;
 	int i3 = i2 + ndit;
 	int j3 = j2 + ndit;

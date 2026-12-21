@@ -30,7 +30,8 @@
  * the input file and returns an array of strings that can be later
  * parsed and ingested by the concerned code blocks. An optional pointer
  * to integer allows the function to keep track of the number of file
- * lines that were read, if needed.
+ * lines that were read, if needed. The carriage return that ends the lines
+ * of a file with Windows line ends (CRLF) is removed.
  *
  * \param file_name: `string` The path of the file to be read.
  * \param count: `int*` Pointer to an integer recording the number of

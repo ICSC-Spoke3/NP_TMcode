@@ -24,6 +24,7 @@
 #ifdef USE_LAPACK
 
 #include <cstring>
+#include <string>
 
 #ifndef INCLUDE_TYPES_H_
 #include "../include/types.h"
@@ -70,7 +71,6 @@ using namespace std;
 void zinvert(dcomplex **mat, np_int n, int &jer, const RuntimeSettings& rs, short mode) {
   jer = 0;
   if (mode < 0) mode = rs.invert_mode;
-  char buffer[128];
   string message;
   lapack_int info, inc1 = 1;
   lcomplex *arr = (lcomplex *)mat[0];
@@ -219,9 +219,9 @@ lapack_int lapack_newton(
         }
       } else {
 	if (curmax > 0.1) {
-	  sprintf(buffer, "iteration %d achieved limiting residue %.5le. Cannot reach goal. Reverting.\n", ri, curmax);
+	  sprintf(buffer, "refinement iteration %d has the limiting residue %.5le, above the target: the inverse is not refined.\n", ri, curmax);
 	  message = buffer;
-	  rs.logger->log(message);
+	  rs.logger->log(message, LOG_WARN);
 	  memcpy(a, unrefined, mm * sizeof(lcomplex));
 	} else {
 	  sprintf(buffer, "iteration %d achieved limiting residue %.5le. Stopping.\n", ri, curmax);
@@ -236,9 +236,9 @@ lapack_int lapack_newton(
 	message = buffer;
 	rs.logger->log(message, LOG_WARN);
       } else {
-	sprintf(buffer, "iteration %d has residue %.5le. Reverting to unrefined and stopping.\n", ri, curmax);
+	sprintf(buffer, "refinement iteration %d has residue %.5le, larger than before: the inverse is not refined.\n", ri, curmax);
 	message = buffer;
-	rs.logger->log(message);
+	rs.logger->log(message, LOG_WARN);
 	memcpy(a, unrefined, mm * sizeof(lcomplex));
       }
       break; // ri for

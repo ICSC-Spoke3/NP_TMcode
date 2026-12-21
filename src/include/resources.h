@@ -192,9 +192,10 @@ public:
    * \brief Collect the resources of all the MPI processes.
    *
    * All the processes call it at the same point. Process `r` uses GPU
-   * `r % device_count`, if `device_count` is not 0. In OpenMP offload
-   * builds, a `device_count` of 0 is replaced by the number of offload
-   * devices.
+   * `r % device_count`, if `device_count` is not 0, as the drivers assign
+   * it (`proc_device`): the number of GPUs found by MAGMA or cuBLAS, or by
+   * the OpenMP runtime in offload builds without them (0 if their
+   * initialization failed).
    *
    * \param mpidata: `const mixMPI *` MPI data of the process.
    * \param device_count: `int` Number of GPUs that the process can use.
@@ -241,6 +242,26 @@ void check_memory(
  * \throws DeviceError If a process has no usable GPU and the policy is `STOP`.
  */
 void check_devices(const ResourceSurvey& survey, short policy, Logger *logger);
+
+/**
+ * \brief Check that the double-double ("quadruple") precision inversion can run.
+ *
+ * Called by MPI process 0, with the survey made at the start of the run,
+ * when the input asks for `USE_QUADRUPLE=1`. The inversion needs a build
+ * with OpenMP offload (`ENABLE_QUADS`, see `configure
+ * --disable-quad-precision`) and a GPU in each process. If a process has
+ * none, the policy decides: `STOP` throws a device error,
+ * `USE_CPU_FALLBACK` writes a warning, and that process inverts its
+ * matrices on the CPU in double precision.
+ *
+ * \param survey: `const ResourceSurvey &` Resources of the processes.
+ * \param requested: `bool` Whether the input asks for the double-double inversion.
+ * \param policy: `short` Device policy (a `DevicePolicy` value).
+ * \param logger: `Logger *` Logger for the warnings.
+ * \throws ParseError If the inversion is requested and the build does not support it.
+ * \throws DeviceError If a process has no GPU and the policy is `STOP`.
+ */
+void check_quad_precision(const ResourceSurvey& survey, bool requested, short policy, Logger *logger);
 
 /**
  * \brief Check that an allocation fits in the host memory, in a single process.

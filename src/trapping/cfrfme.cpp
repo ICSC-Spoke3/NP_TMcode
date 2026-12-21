@@ -70,6 +70,10 @@
 #include "../include/resources.h"
 #endif
 
+#ifndef INCLUDE_TRAPPING_H_
+#include "../include/trapping.h"
+#endif
+
 #ifdef USE_NVTX
 #include <nvtx3/nvToolsExt.h>
 #endif
@@ -206,36 +210,55 @@ using namespace std;
 static int frfme_input_line = 0;
 //! \endcond
 
+/*! \brief Read a real number written with a FORTRAN or a C exponent.
+ *
+ *  `stod()` stops at a `D` or `d` exponent (`2.0d-06` would be read as
+ *  2.0), so the exponent is turned into `e` first, as `Configuration.cpp`
+ *  does for the other input files.
+ *
+ *  \param text: `const string &` The number, as matched in the input line.
+ *  \return value: `double` The value of the number.
+ */
+static double fortran_stod(const string &text) {
+  string number = text;
+  for (char &c : number) {
+    if (c == 'd' || c == 'D') c = 'e';
+  }
+  return stod(number);
+}
+
 /*! \brief C++ implementation of FRFME, without the input error handling.
  *
  *  \param data_file: `string` Name of the input data file.
  *  \param output_path: `string` Directory to write the output files in.
+ *  \param time_logger: `Logger *` Logger of the timing file (NULL for none).
+ *  \return field_file: `string` The file of the field expansion for LFFFT.
  */
-static void frfme_unguarded(string data_file, string output_path);
+static string frfme_unguarded(string data_file, string output_path, Logger *time_logger);
 
-/*! \brief C++ implementation of FRFME
- *
- *  Malformed values in the input file are reported as a `ParseError` that
- *  names the file and the line.
- *
- *  \param data_file: `string` Name of the input data file.
- *  \param output_path: `string` Directory to write the output files in.
- */
-void frfme(string data_file, string output_path) {
+std::string frfme(std::string data_file, std::string output_path, Logger *time_logger) {
+  string field_file;
   frfme_input_line = 0;
-  parse_guarded(data_file, frfme_input_line, [&]() { frfme_unguarded(data_file, output_path); });
+  parse_guarded(data_file, frfme_input_line, [&]() { field_file = frfme_unguarded(data_file, output_path, time_logger); });
+  return field_file;
 }
 
-static void frfme_unguarded(string data_file, string output_path) {
+static string frfme_unguarded(string data_file, string output_path, Logger *time_logger) {
 #ifdef USE_NVTX
   nvtxRangePush("Running frfme()");
 #endif
-  chrono::time_point<chrono::high_resolution_clock> t_start = chrono::high_resolution_clock::now();
+  const chrono::time_point<chrono::high_resolution_clock> t_stage_start = chrono::high_resolution_clock::now();
+  chrono::time_point<chrono::high_resolution_clock> t_start = t_stage_start;
   chrono::time_point<chrono::high_resolution_clock> t_end;
   chrono::duration<double> elapsed, frfme_duration;
   char buffer[256];
   string message = "INIT";
   Logger logger(LOG_INFO);
+  // Messages that also go to the timing log (sizes, memory, times).
+  auto log_timing = [&](const string& text) {
+    logger.log(text);
+    if (time_logger != NULL) time_logger->log("FRFME: " + text);
+  };
   string tfrfme_name = output_path + "/c_TFRFME.hd5";
   TFRFME *tfrfme = NULL;
   Swap1 *tt1 = NULL;
@@ -243,8 +266,6 @@ static void frfme_unguarded(string data_file, string output_path) {
   char namef[7];
   char more;
   dcomplex *wk = NULL;
-  const dcomplex cc0 = 0.0 + 0.0 * I;
-  const dcomplex uim = 0.0 + 1.0 * I;
   int line_count = 0, last_read_line = 0;
   regex re = regex("-?[0-9]+");
   string *file_lines = load_file(data_file, &line_count);
@@ -256,7 +277,8 @@ static void frfme_unguarded(string data_file, string output_path) {
   regex_search(str_target, m, re);
   int jlml = stoi(m.str());
   // Input parameters
-  int lmode, lm;
+  // Set from the TFRFME file or by the parsing loop below (stoi() throws on a missing value).
+  int lmode = 0, lm = 0;
   double vk = 0.0, exri = 0.0, an = 0.0, ff = 0.0, tra = 0.0;
   double exdc = 0.0, wp = 0.0, xip = 0.0, xi = 0.0;
   int idfc = 0, nxi = 0;
@@ -273,12 +295,17 @@ static void frfme_unguarded(string data_file, string output_path) {
   double *vkv = NULL;
   double *_xv = NULL, *_yv = NULL, *_zv = NULL;
   // Vector size variables
-  int wsum_size;
   // End of vector size variables
   if (jlmf != 1) {
 #ifdef USE_NVTX
     nvtxRangePush("frfme() with jlmf != 1");
 #endif
+    // JLMF > 1 continues a previous run, which left its files in the output
+    // folder.
+    const string previous_run = "FRFME data of a previous run (JLMF > 1)";
+    check_input_file(tfrfme_name, previous_run);
+    check_input_file(output_path + "/c_TEMPTAPE1.hd5", previous_run);
+    check_input_file(output_path + "/c_TEMPTAPE2.hd5", previous_run);
     if (tfrfme == NULL) tfrfme = TFRFME::from_binary(tfrfme_name, "HDF5");
     if (tfrfme != NULL) {
       lmode = tfrfme->lmode;
@@ -317,18 +344,15 @@ static void frfme_unguarded(string data_file, string output_path) {
 	nlmmt = tt2->nlmmt;
 	nrvc = tt2->nrvc;
       } else {
-	message = "could not open TEMPTAPE2 file.\n";
-	logger.err(message);
+	throw InputError("could not read the file \"" + tempname2 + "\"");
       }
       string tempname1 = output_path + "/c_TEMPTAPE1.hd5";
       if (tt1 == NULL) tt1 = Swap1::from_binary(tempname1, "HDF5");
       if (tt1 == NULL) {
-	message = "could not open TEMPTAPE1 file.\n";
-	logger.err(message);
+	throw InputError("could not read the file \"" + tempname1 + "\"");
       }
     } else {
-      message = "could not open TFRFME file.\n";
-      logger.err(message);
+      throw InputError("could not read the file \"" + tfrfme_name + "\"");
     }
 #ifdef USE_NVTX
     nvtxRangePop();
@@ -354,21 +378,21 @@ static void frfme_unguarded(string data_file, string output_path) {
     }
     re = regex("-?[0-9]\\.[0-9]+([dDeE][-+]?[0-9]+)?");
     regex_search(str_target, m, re);
-    wlenfr = stod(m.str());
+    wlenfr = fortran_stod(m.str());
     str_target = checked_line(file_lines, line_count, last_read_line++, data_file, frfme_input_line);
     for (int cli = 0; cli < 3; cli++) {
       regex_search(str_target, m, re);
-      if (cli == 0) an = stod(m.str());
-      else if (cli == 1) ff = stod(m.str());
-      else if (cli == 2) tra = stod(m.str());
+      if (cli == 0) an = fortran_stod(m.str());
+      else if (cli == 1) ff = fortran_stod(m.str());
+      else if (cli == 2) tra = fortran_stod(m.str());
       str_target = m.suffix().str();
     }
     str_target = checked_line(file_lines, line_count, last_read_line++, data_file, frfme_input_line);
     for (int cli = 0; cli < 3; cli++) {
       regex_search(str_target, m, re);
-      if (cli == 0) spd = stod(m.str());
-      else if (cli == 1) spdfr = stod(m.str());
-      else if (cli == 2) exdcl = stod(m.str());
+      if (cli == 0) spd = fortran_stod(m.str());
+      else if (cli == 1) spdfr = fortran_stod(m.str());
+      else if (cli == 2) exdcl = fortran_stod(m.str());
       str_target = m.suffix().str();
     }
     str_target = checked_line(file_lines, line_count, last_read_line++, data_file, frfme_input_line);
@@ -386,7 +410,7 @@ static void frfme_unguarded(string data_file, string output_path) {
 	more = 'E';
 	sprintf(namef, "c_TEDF");
       } else {
-	throw(UnrecognizedConfigurationException("[ERROR] only 'm', 'M', 'e', or 'E' accepted as modes!\n"));
+	throw(UnrecognizedConfigurationException("only 'm', 'M', 'e', or 'E' accepted as modes"));
       }
     }
     str_target = m.suffix().str();
@@ -396,6 +420,7 @@ static void frfme_unguarded(string data_file, string output_path) {
     string tedf_name = output_path + "/" + namef + ".hd5";
     // Check for run-time options
     bool skip_frfme = false;
+    string precomputed_name = "";
     double host_ram_gb = 0.0;
     short memory_policy = MEMORY_POLICY_STOP;
     last_read_line++; // skip the end-of-data code
@@ -412,10 +437,11 @@ static void frfme_unguarded(string data_file, string output_path) {
       }
       if (str_target.size() > 12) {
 	if (str_target.substr(0, 12).compare("PRECOMPUTED=") == 0) {
-	  string precomp_name = output_path + "/" + str_target.substr(12, str_target.size());
-	  // TODO: check that the file exists and it is suitable for the calculation.
-	  message = "using precomputed file " + precomp_name + "\n";
-	  logger.log(message);
+	  // A relative name is in the output folder.
+	  precomputed_name = str_target.substr(12, str_target.size());
+	  if (precomputed_name.substr(0, 1).compare("/") != 0) {
+	    precomputed_name = output_path + "/" + precomputed_name;
+	  }
 	  skip_frfme = true;
 	  is_parsed = true;
 	}
@@ -424,12 +450,18 @@ static void frfme_unguarded(string data_file, string output_path) {
 	if (str_target.size() > 0) {
 	  if (str_target.substr(0, 1).compare("#") != 0) {
 	    // ERROR: found an unrecognized option that is not marked as comment
-	    throw(UnrecognizedConfigurationException("[ERROR] unrecognized option \"" + str_target + "\"!\n"));
+	    throw(UnrecognizedConfigurationException("unrecognized option \"" + str_target + "\""));
 	  }
 	}
       }
     }
-    if (skip_frfme) return;
+    if (skip_frfme) {
+      // LFFFT checks that the field matches the T-matrix.
+      check_input_file(precomputed_name, "pre-computed field expansion (PRECOMPUTED=)");
+      log_timing("using the pre-computed field expansion \"" + precomputed_name + "\": FRFME is skipped.\n");
+      delete[] file_lines;
+      return precomputed_name;
+    }
     check_input_file(tedf_name, "scatterer data (written by a previous np_sphere or np_cluster run)");
     ScattererConfiguration *tedf = ScattererConfiguration::from_binary(tedf_name, "HDF5");
 #ifdef USE_NVTX
@@ -438,9 +470,6 @@ static void frfme_unguarded(string data_file, string output_path) {
     if (tedf == NULL) {
       throw(InputError("could not open the scatterer data file \"" + tedf_name + "\""));
     }
-    int iduml, idum;
-    iduml = tedf->number_of_spheres;
-    idum = tedf->get_iog(iduml - 1);
     exdc = tedf->exdc;
     wp = tedf->wp;
     xip = tedf->xip;
@@ -450,12 +479,13 @@ static void frfme_unguarded(string data_file, string output_path) {
       if (ixi <= nxi) {
 	xi = tedf->get_scale(ixi - 1);
       } else { // label 96
+	// The FORTRAN code writes "WRONG INPUT TAPE" in OFRFME and stops.
 	delete tedf;
-	// label 98
-	string output_name = output_path + "/c_OFRFME";
-	FILE *output = fopen(output_name.c_str(), "w");
-	fprintf(output, "  WRONG INPUT TAPE\n");
-	fclose(output);
+	delete[] file_lines;
+	throw UnrecognizedConfigurationException(
+	  "the scale index IXI = " + to_string(ixi) + " is larger than the number of scales ("
+	  + to_string(nxi) + ") of the scatterer data \"" + tedf_name + "\""
+	);
       }
     } else { // label 18
       xi = xip;
@@ -494,17 +524,17 @@ static void frfme_unguarded(string data_file, string output_path) {
     long swap1_size, swap2_size, tfrfme_size;
     double size_mb;
     message = "calculating memory requirements...\n";
-    logger.log(message);
+    log_timing(message);
     swap1_size = Swap1::get_size(lm, nkv);
     size_mb = 1.0 * swap1_size / 1024.0 / 1024.0;
     sprintf(buffer, "Swap 1: %.2lg MB\n", size_mb);
     message = string(buffer);
-    logger.log(message);
+    log_timing(message);
     swap2_size = Swap2::get_size(nkv);
     size_mb = 1.0 * swap2_size / 1024.0 / 1024.0;
     sprintf(buffer, "Swap 2: %.2lg MB\n", size_mb);
     message = string(buffer);
-    logger.log(message);
+    log_timing(message);
     tt2 = new Swap2(nkv);
     vkv = tt2->get_vector();
     // End of array initialization
@@ -528,7 +558,7 @@ static void frfme_unguarded(string data_file, string output_path) {
     size_mb = 1.0 * tfrfme_size / 1024.0 / 1024.0;
     sprintf(buffer, "TFRFME: %.2lg MB\n", size_mb);
     message = string(buffer);
-    logger.log(message);
+    log_timing(message);
     // Coefficients rearranged for the loop over grid points: by tiles of
     // orders in cpu_loop(), or copied for the GPU in offload_loop().
     const long loop_nkvs = (long)nkv * nkv;
@@ -544,25 +574,25 @@ static void frfme_unguarded(string data_file, string output_path) {
     size_mb = 1.0 * loop_size / 1024.0 / 1024.0;
     sprintf(buffer, "Loop coefficients: %.2lg MB\n", size_mb);
     message = string(buffer);
-    logger.log(message);
+    log_timing(message);
     size_mb = 1.0 * (swap1_size + swap2_size + tfrfme_size + loop_size) / 1024.0 / 1024.0;
     sprintf(buffer, "TOTAL: %.2lg MB\n", size_mb);
     message = string(buffer);
-    logger.log(message);
+    log_timing(message);
     // Swap 2 is already allocated: check the rest before allocating it.
     check_host_memory(
       swap1_size + tfrfme_size + loop_size, "the FRFME data", host_ram_gb, memory_policy, &logger
     );
     sprintf(buffer, "nxv = %d, nyv = %d, nzv = %d, nrvc = %d\n", nxv, nyv, nzv, (nxv * nyv * nzv));
     message = string(buffer);
-    logger.log(message);
+    log_timing(message);
     sprintf(buffer, "nlmmt = %d, nkv = %d\n", nlmmt, nkv);
     message = string(buffer);
-    logger.log(message);
+    log_timing(message);
     
     tfrfme = new TFRFME(lmode, lm, nkv, nxv, nyv, nzv);
     if (tfrfme == NULL)
-      throw(ObjectAllocationException("[ERROR] could not initialize TFRFME structure!\n"));
+      throw(ObjectAllocationException("could not initialize TFRFME structure"));
     _xv = tfrfme->get_x();
     _yv = tfrfme->get_y();
     _zv = tfrfme->get_z();
@@ -646,10 +676,10 @@ static void frfme_unguarded(string data_file, string output_path) {
   dcomplex *global_vec_w = (dcomplex *)zeroed_aligned_alloc(64, size_global_vec_w * sizeof(dcomplex));
 #endif // USE_TARGET_OFFLOAD
   message = "looping over " + to_string(jlml - jlmf + 1) + " J iterations.\n";
-  logger.log(message);
+  log_timing(message);
 #ifdef USE_TARGET_OFFLOAD
   t_end = chrono::high_resolution_clock::now();
-  elapsed = t_start - t_end;
+  elapsed = t_end - t_start;
   frfme_duration = elapsed;
   t_start = chrono::high_resolution_clock::now();
   message = "computing loop.\n";
@@ -670,7 +700,7 @@ static void frfme_unguarded(string data_file, string output_path) {
   frfme_duration += elapsed;
   sprintf(buffer, "loop calculation took %lfs.\n", elapsed.count());
   message = string(buffer);
-  logger.log(message);
+  log_timing(message);
   free(global_vec_w);
 #else
   // This code block is compiled if USE_TARGET_OFFLOAD is not defined
@@ -685,7 +715,7 @@ static void frfme_unguarded(string data_file, string output_path) {
   elapsed = t_end - t_start;
   sprintf(buffer, "loop calculation took %lfs.\n", elapsed.count());
   message = string(buffer);
-  logger.log(message);
+  log_timing(message);
 #endif // USE_TARGET_OFFLOAD
 #ifdef USE_NVTX
   nvtxRangePop();
@@ -718,18 +748,15 @@ static void frfme_unguarded(string data_file, string output_path) {
 #ifdef USE_NVTX
   nvtxRangePop();
 #endif
-#ifdef USE_TARGET_OFFLOAD
-  elapsed = chrono::high_resolution_clock::now() - t_end;
-  frfme_duration += elapsed;
-#else
-  elapsed = chrono::high_resolution_clock::now() - t_start;
-  frfme_duration = elapsed;
-#endif
+  // The whole stage, from the reading of the input (t_start is reset for
+  // the loop).
+  frfme_duration = chrono::high_resolution_clock::now() - t_stage_start;
   message = "FRFME took " + to_string(frfme_duration.count()) + "s.\n";
-  logger.log(message);
+  log_timing(message);
 #ifdef USE_NVTX
   nvtxRangePop();
 #endif
+  return tfrfme_name;
 }
  // STALE CODE BLOCK
  // else { // Should never happen.

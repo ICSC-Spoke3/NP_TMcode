@@ -35,10 +35,11 @@
 #include "../include/utils.h"
 #endif
 
-using namespace std;
+#ifndef INCLUDE_TRAPPING_H_
+#include "../include/trapping.h"
+#endif
 
-extern void frfme(string data_file, string output_path);
-extern void lffft(string data_file, string output_path);
+using namespace std;
 
 /*! \brief Main program execution body.
  *
@@ -54,6 +55,7 @@ int main(int argc, char **argv) {
   string lffft_data_file = "../../test_data/trapping/DLFFFT";
   string output_path = ".";
   const string usage = "usage: np_trapping [FRFME_INPUT LFFFT_INPUT OUTPUT_FOLDER]";
+  FILE *timing_file = NULL;
   // Errors stop the program with the exit status of their category (see
   // errors.h).
   try {
@@ -76,13 +78,37 @@ int main(int argc, char **argv) {
       check_input_file(lffft_data_file, "LFFFT input");
       check_output_folder(output_path);
       Logger logger(LOG_DEBG);
-      frfme(frfme_data_file, output_path);
-      lffft(lffft_data_file, output_path);
+      // Check what LFFFT needs before FRFME, the long stage: its input file
+      // and the T-matrix of a previous run (the field expansion is checked
+      // by FRFME, which writes it or reads a pre-computed one).
+      LffftSettings lffft_settings = lffft_read_settings(lffft_data_file);
+      check_input_file(
+	output_path + "/c_TTMS.hd5",
+	"T-matrix (written by a previous np_sphere, np_cluster or np_inclusion run)"
+      );
+      if (lffft_settings.jss == 1) {
+	check_input_file(output_path + "/c_TWS", "field data (JSS = 1)");
+      }
+      // The timing log, as in the other programs: sizes, memory
+      // requirements and times of the two stages.
+      const string timing_name = output_path + "/c_timing.log";
+      timing_file = fopen(timing_name.c_str(), "w");
+      if (timing_file == NULL) {
+	throw OutputError("cannot create the timing log \"" + timing_name + "\"");
+      }
+      Logger time_logger(LOG_DEBG, timing_file);
+      time_logger.log("np_trapping v" + string(NPTM_VERSION) + ": FRFME input \"" + frfme_data_file
+		      + "\", LFFFT input \"" + lffft_data_file + "\"\n");
+      string field_file = frfme(frfme_data_file, output_path, &time_logger);
+      lffft(lffft_settings, field_file, output_path, &time_logger);
       elapsed = chrono::high_resolution_clock::now() - t_start;
-      logger.log("calculation lasted " + to_string(elapsed.count()) + "s.\n");
+      const string message = "Calculation lasted " + to_string(elapsed.count()) + "s.\n";
+      logger.log(message);
+      time_logger.log(message);
     }
   } catch (const std::exception &ex) {
     ierr = report_stopping_error(ex, NULL);
   }
+  if (timing_file != NULL) fclose(timing_file);
   return ierr;
 }

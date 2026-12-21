@@ -35,13 +35,15 @@
 #  copied here. The sizes of the C++ class instances are those of an x86_64
 #  Linux build.
 #
-#  The module is imported by `guess_resources.py` and `model_maker.py`.
+#  The module is imported by `guess_resources.py` and `nptm_model.py` (used by
+#  `model_maker.py`).
 
 import math
 
 ## \cond
 GIB = 1024.0 * 1024.0 * 1024.0
 DCOMPLEX = 16
+DD_COMPLEX = 32
 DOUBLE = 8
 INT = 4
 LONG = 8
@@ -302,7 +304,7 @@ def output_size(model, scales=0):
     nt, nts, nph, nphs, ndirs = direction_counts(model['angles'], model.get('isam', 0))
     angles = DOUBLE * (nt + nph + nts + nphs) + 5 * DOUBLE * ndirs + 2 * DOUBLE * 3 * ndirs
     if (model['app'] == "SPHERE"):
-        result = SIZEOF_SPHERE_OUTPUT_INFO + INT * xib + SHORT * xib + 2 * DOUBLE * xib
+        result = SIZEOF_SPHERE_OUTPUT_INFO + 2 * INT * xib + 2 * SHORT * xib + 2 * DOUBLE * xib + DCOMPLEX * xib
         result += 17 * DOUBLE * nconf * xib + 2 * DCOMPLEX * nconf * xib + angles
         result += 4 * DCOMPLEX * nsph * ndirs * xib + 3 * DOUBLE * nsph * nt * nph * xib
         result += 2 * DOUBLE * 16 * nsph * ndirs * xib
@@ -361,9 +363,14 @@ def cpu_inversion_workspace(n, mode, refine, lapack, int_bytes):
 #  \param lapack: `bool` Whether the build uses LAPACK (for the CPU inversion).
 #  \param int_bytes: `int` Size of the LAPACK and MAGMA integers.
 #  \param on_gpu: `bool` Whether the GPU inverts the matrix (MAGMA and cuBLAS builds).
+#  \param quad: `bool` Whether the matrix is inverted in double-double precision
+#  (`USE_QUADRUPLE=1`, on a GPU in any back end, optional, default False).
 #  \return bytes: `int` Size in bytes.
-def inversion_workspace(n, mode, refine, backend, lapack, int_bytes, on_gpu=True):
+def inversion_workspace(n, mode, refine, backend, lapack, int_bytes, on_gpu=True, quad=False):
     matrix = DCOMPLEX * n * n
+    if (quad and on_gpu):
+        # Double-double copy of the matrix.
+        return DD_COMPLEX * n * n
     if (backend == "magma" and on_gpu):
         result = int_bytes * n
         if (mode == "GESV"):
@@ -387,8 +394,13 @@ def inversion_workspace(n, mode, refine, backend, lapack, int_bytes, on_gpu=True
 #  \param mode: `str` Inversion mode (`LU`, `GESV`, `RBT` or `SVD`).
 #  \param refine: `bool` Whether the iterative refinement is enabled.
 #  \param backend: `str` Inversion back end of the build (one of `BACKENDS`).
+#  \param quad: `bool` Whether the matrix is inverted in double-double precision
+#  (`USE_QUADRUPLE=1`, in any back end, optional, default False).
 #  \return bytes: `int` Size in bytes (0 for CPU back ends).
-def device_inversion_size(n, mode, refine, backend):
+def device_inversion_size(n, mode, refine, backend, quad=False):
+    if (quad):
+        # Matrix, inverse and solve workspace in double-double, and pivots.
+        return 3 * DD_COMPLEX * n * n + LONG * n
     matrix = DCOMPLEX * n * n
     vector = DCOMPLEX * n
     if (backend == "magma"):
@@ -416,7 +428,8 @@ def device_inversion_size(n, mode, refine, backend):
 #  - `nsph`, `lm` (single sphere), `li`, `le`, `npnt`, `npntts`, `nxi`;
 #  - `configurations` and `nshl` (layers of each sphere type);
 #  - `angles`: the 12 angles of the geometry file, and `isam` (default 0);
-#  - `refine` (`bool`), `inv_mode` (`str`), `device_policy` (`str`).
+#  - `refine` (`bool`), `inv_mode` (`str`), `device_policy` (`str`);
+#  - `quad` (`bool`, optional): double-double inversion (`USE_QUADRUPLE=1`).
 #
 #  \param model: `dict` Model description.
 #  \param backend: `str` Inversion back end of the build (one of `BACKENDS`, optional, default `lapack`).
@@ -433,18 +446,19 @@ def memory_needs(model, backend="lapack", threads=1, lapack=True, int_bytes=8):
     n = matrix_order(model)
     mode = model.get('inv_mode', "LU")
     refine = bool(model.get('refine', False))
+    quad = bool(model.get('quad', False))
     needs['matrix_order'] = n
     needs['matrix'] = DCOMPLEX * n * n
     needs['iteration_data'] = iteration_data_size(model)
     needs['output'] = output_size(model)
     needs['scale_output'] = output_size(model, 1)
     if (n > 0):
-        workspace = inversion_workspace(n, mode, refine, backend, lapack, int_bytes)
-        if (model.get('device_policy', "STOP") == "USE_CPU_FALLBACK" and backend in ("magma", "cublas")):
+        workspace = inversion_workspace(n, mode, refine, backend, lapack, int_bytes, True, quad)
+        if (model.get('device_policy', "STOP") == "USE_CPU_FALLBACK" and (quad or backend in ("magma", "cublas"))):
             cpu = inversion_workspace(n, mode, refine, backend, lapack, int_bytes, False)
             if (cpu > workspace):
                 workspace = cpu
-        device = device_inversion_size(n, mode, refine, backend)
+        device = device_inversion_size(n, mode, refine, backend, quad)
     else:
         workspace = 0
         device = 0

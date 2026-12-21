@@ -92,7 +92,6 @@ HDFFile* HDFFile::from_schema(
 ) {
   HDFFile *hdf_file = new HDFFile(name, flags, fcpl_id, fapl_id);
   hid_t file_id = hdf_file->get_file_id();
-  herr_t status;
   string *rec_types = schema.get_record_types();
   string *rec_names = schema.get_record_names();
   string known_types[] = {"INT32", "FLOAT64", "COMPLEX128", "INT64", "INT16"};
@@ -144,8 +143,8 @@ HDFFile* HDFFile::from_schema(
 				   file_id, rec_names[ri].c_str(), data_type, dataspace_id, H5P_DEFAULT,
 				   H5P_DEFAULT, H5P_DEFAULT
 				   );
-      status = H5Sclose(dataspace_id);
-      status = H5Dclose(dataset_id);
+      H5Sclose(dataspace_id);
+      H5Dclose(dataset_id);
       delete[] dims;
       delete[] max_dims;
     } else {
@@ -278,11 +277,11 @@ VirtualAsciiFile::VirtualAsciiFile(const mixMPI *mpidata, int rr) {
     // receive the size of the string to receive
     MPI_Recv(&mysize, 1, MPI_INT32_T, rr, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
     // allocate the buffer accordingly
-    char buffer[mysize+1];
+    std::vector<char> buffer(mysize + 1);
     // receive the char buffer
-    MPI_Recv(buffer, mysize+1, MPI_CHAR, rr, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    MPI_Recv(buffer.data(), mysize+1, MPI_CHAR, rr, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
     // append to the vector
-    _file_lines->push_back(buffer);
+    _file_lines->push_back(buffer.data());
   }
 }
 #endif
