@@ -6,6 +6,8 @@ BUILDFORTRAN="auto"
 CUBLAS="auto"
 CXX_DBG=" -ggdb"
 CXX_OPT=3
+ENABLE_SANITIZERS="no"
+EXTRA_CXXFLAGS=""
 DEBUGFLAGS=""
 ENABLE_ILP64="yes"
 FC_OPT=3
@@ -30,6 +32,7 @@ ASNEEDED="-Wl,--as-needed "
 OFFLOAD_ARCH="auto"
 OFFLOAD_CUDA_PATH="auto"
 OFFLOAD_TARGET="auto"
+QUADS="auto"
 MAGMA_BACKEND="none"
 # End of default configuration settings
 
@@ -88,6 +91,9 @@ function print_help {
     echo "--disable-gdb                     Disable GNU debugger.                          "
     echo "--enable-ilp64                    Enable 64-bit integers (DEFAULT).              "
     echo "--disable-ilp64                   Disable 64-bit integers.                       "
+    echo "--enable-sanitizers               Build with the address and undefined behaviour "
+    echo "                                  sanitizers of the compiler (for testing).      "
+    echo "--disable-sanitizers              Build without sanitizers (DEFAULT).            "
     echo "--enable-offload                  Enable GPU offloading (DEFAULT).               "
     echo "--disable-offload                 Disable GPU offloading.                        "
     echo "--with-offload-target=TARGET      Offload to NVIDIA (nvptx) or AMD (amdgcn) GPUs."
@@ -100,6 +106,10 @@ function print_help {
     echo "                                  sm_70 / gfx90a with g++, native with clang.    "
     echo "--with-offload-cuda=PATH          CUDA installation used by clang for offloading "
     echo "                                  (default: detected).                           "
+    echo "--enable-quad-precision           Build the double-double (quadruple precision)  "
+    echo "                                  matrix inversion of USE_QUADRUPLE=1 (DEFAULT   "
+    echo "                                  when GPU offloading is enabled).               "
+    echo "--disable-quad-precision          Do not build it.                               "
     echo "--enable-openmp                   Enable OpenMP multi-threading (DEFAULT).       "
     echo "--disable-openmp                  Disable OpenMP multi-threading.                "
     echo "--enable-debug=FEATURE            Enable debug output of specified feature.      "
@@ -111,9 +121,15 @@ function print_help {
     echo "--help                            Print this help and exit.                      "
     echo "--with-cublas                     Use cuBLAS and cuSOLVER (DEFAULT).             "
     echo "--without-cublas                  Disable cuBLAS.                                "
+    echo "--with-cflags=FLAGS               Add FLAGS to the C++ compiler flags (detected  "
+    echo "                                  or from CXXFLAGS), e.g. --with-cflags=\"-Wall  "
+    echo "                                  -Wvla\" (can be given more than once). They are "
+    echo "                                  not used by the configuration tests.           "
     echo "--with-fflags=FFLAGS              Use specified FORTRAN compiler flags instead of"
     echo "                                  detected ones.                                 "
-    echo "--with-hdf5=HDF5_PATH             Use specified HDF5 distribution.               "
+    echo "--with-hdf5=HDF5_PATH             Use specified HDF5 distribution (headers in    "
+    echo "                                  HDF5_PATH/include, library in HDF5_PATH/lib or "
+    echo "                                  HDF5_PATH/lib64).                              "
     echo "--with-include=[PATH]             Use additional include paths (can be given more"
     echo "                                  than once).                                    "
     echo "--with-lapack                     Use LAPACK (DEFAULT).                          "
@@ -136,8 +152,10 @@ function print_help {
     echo "CXXFLAGS                          C++ compilation flags.                         "
     echo "CXXLDFLAGS                        C++ linker flags.                              "
     echo "FC                                FORTRAN compiler.                              "
-    echo "HDF5_INCLUDE                      Path to the HDF5 header files.                 "
+    echo "HDF5_INCLUDE (or HDF5_INC)        Path to the HDF5 header files.                 "
     echo "HDF5_LIB                          Path to the HDF5 library files.                "
+    echo "HDF5_HOME, HDF5_ROOT, HDF5_DIR    Root folder of the HDF5 installation (as set by"
+    echo "                                  modules), for the paths not given above.       "
     echo "MAGMA_HOME                        Root folder of MAGMA distribution.             "
     echo "ROCM_PATH                         Root folder of the ROCm installation, for a    "
     echo "                                  MAGMA built on HIP and for AMD offloading      "
@@ -168,6 +186,40 @@ EOF
 num_args=${#@}
 declare -a args=("$@")
 
+# The configuration log starts with the command line, quoted so that it can
+# be run again, the folder it was run in and the influential environment
+# variables that are set (see the help). --help writes no log.
+help_requested="no"
+for arg in "${args[@]}"
+do
+    if [ "x$(echo $arg | cut -d '=' -f1)" = "x--help" ]; then
+	help_requested="yes"
+    fi
+done
+if [ "x$help_requested" = "xno" ]; then
+    configure_command=$(printf '%q' "$0")
+    for arg in "${args[@]}"
+    do
+	configure_command="${configure_command} $(printf '%q' "$arg")"
+    done
+    configure_environment=""
+    for var in AR CUDA_HOME CUDA_PATH CUDAFLAGS CUDALDFLAGS CXX CXXFLAGS CXXLDFLAGS FC \
+	       HDF5_INCLUDE HDF5_INC HDF5_LIB HDF5_HOME HDF5_ROOT HDF5_DIR MAGMA_HOME ROCM_PATH \
+	       OMPI_CXX MPICH_CXX
+    do
+	if [ -n "${!var+x}" ]; then
+	    configure_environment="${configure_environment} ${var}=$(printf '%q' "${!var}")"
+	fi
+    done
+    if [ "x$configure_environment" = "x" ]; then
+	configure_environment=" none of the influential variables is set"
+    fi
+    echo "NPtm_code configuration" > configure.log
+    echo "configure: command line: ${configure_command}" >>configure.log
+    echo "configure: run in: $(pwd)" >>configure.log
+    echo "configure: environment:${configure_environment}" >>configure.log
+fi
+
 # Argument parsing section
 for arg in "${args[@]}"
 do
@@ -181,6 +233,10 @@ do
     elif [ "x$cut_arg" = "x--disable-gdb" ]; then
 	FC_DBG=""
 	CXX_DBG=""
+    elif [ "x$cut_arg" = "x--enable-sanitizers" ]; then
+	ENABLE_SANITIZERS="yes"
+    elif [ "x$cut_arg" = "x--disable-sanitizers" ]; then
+	ENABLE_SANITIZERS="no"
     elif [ "x$cut_arg" = "x--enable-ilp64" ]; then
 	ENABLE_ILP64="yes"
     elif [ "x$cut_arg" = "x--disable-ilp64" ]; then
@@ -204,6 +260,10 @@ do
 	OFFLOAD_ARCH=$(echo $arg | cut -d '=' -f2)
     elif [ "x$cut_arg" = "x--with-offload-cuda" ]; then
 	OFFLOAD_CUDA_PATH=$(echo $arg | cut -d '=' -f2)
+    elif [ "x$cut_arg" = "x--enable-quad-precision" ]; then
+	QUADS="yes"
+    elif [ "x$cut_arg" = "x--disable-quad-precision" ]; then
+	QUADS="no"
     elif [ "x$cut_arg" = "x--enable-openmp" ]; then
 	OMPMODE="yes"
     elif [ "x$cut_arg" = "x--disable-openmp" ]; then
@@ -242,6 +302,16 @@ do
 	CUBLAS="yes"
     elif [ "x$cut_arg" = "x--without-cublas" ]; then
 	CUBLAS="no"
+    elif [ "x$cut_arg" = "x--with-cflags" ]; then
+	# Everything after the first "=", which may contain "=" itself
+	# (e.g. -std=c++17) and spaces (quoted on the command line).
+	user_flags="${arg#*=}"
+	if [ "x$user_flags" = "x$arg" ] || [ "x$user_flags" = "x" ]; then
+	    echo "ERROR: option --with-cflags requires a list of flags, e.g. --with-cflags=\"-Wall -Wvla\"."
+	    echo "ERROR: option --with-cflags requires a list of flags, e.g. --with-cflags=\"-Wall -Wvla\"." >>configure.log
+	    exit 1
+	fi
+	EXTRA_CXXFLAGS="${EXTRA_CXXFLAGS} ${user_flags}"
     elif [ "x$cut_arg" = "x--with-fflags" ]; then
 	custom_flags=$(echo $arg | cut -d '=' -f2)
 	if [ "x$custom_flags" != "x" ]; then
@@ -255,8 +325,8 @@ do
 	    FFLAGS=$custom_flags
 	fi
     elif [ "x$cut_arg" = "x--with-hdf5" ]; then
-	HDF5_HOME=$(echo $arg | cut -d '=' -f2)
-	if [ "x${HDF5_HOME}" = "x" ]; then
+	HDF5_WITH=$(echo $arg | cut -d '=' -f2)
+	if [ "x${HDF5_WITH}" = "x" ]; then
 	    echo "ERROR: option --with-hdf5 requires a valid HDF5 path."
 	    echo "ERROR: option --with-hdf5 requires a valid HDF5 path." >>configure.log
 	    exit 1
@@ -299,7 +369,6 @@ done
 
 # Configuration logic
 echo "NPtm_code configuration"
-echo "NPtm_code configuration" > configure.log
 # The version of the package is the "version" key of CITATION.cff, in the
 # root folder of the repository; the programs get it as NPTM_VERSION_ID.
 echo -n "configure: checking the code version... "
@@ -460,14 +529,28 @@ else
 fi
 echo -n "configure: checking whether $CXX is a GNU compiler... "
 echo -n "configure: checking whether $CXX is a GNU compiler... " >>configure.log
-$CXX --version | grep "g++" > /dev/null
+# clang also defines __GNUC__, and its name contains "g++": test the macros.
+cat > test_compiler.cpp <<EOF
+#if !defined(__GNUC__) || defined(__clang__) || defined(__INTEL_LLVM_COMPILER)
+#error "not GNU"
+#endif
+int main() { return 0; }
+EOF
+$CXX -c test_compiler.cpp -o test_compiler.o > /dev/null 2>&1
 result=$?
+rm -f test_compiler.cpp test_compiler.o
 if [ "x$result" = "x0" ]; then
     echo "yes"
     echo "yes" >>configure.log
 else
-    echo "no"
-    echo "no" >>configure.log
+    $CXX --version | grep -i "clang" > /dev/null
+    if [ "x$?" = "x0" ]; then
+	echo "no (clang)"
+	echo "no (clang)" >>configure.log
+    else
+	echo "no"
+	echo "no" >>configure.log
+    fi
 fi
 echo -n "configure: checking whether $CXX is a MPI compiler... "
 echo -n "configure: checking whether $CXX is a MPI compiler... " >>configure.log
@@ -583,76 +666,92 @@ EOF
 fi
 # End of C++ compiler check
 # Check HDF5
-echo -n "configure: checking for HDF5 header flags..."
-echo -n "configure: checking for HDF5 header flags..." >>configure.log
-if [ "x$HDF5_HOME" != "x" ]; then
-    HDF5_INCLUDE="$HDF5_HOME/include"
-    HDF5_LIB="$HDF5_HOME/lib"
-fi
-if [ "x${HDF5_INCLUDE}${HDF5_LIB}" = "x" ]; then
-    pkg-config --version > /dev/null
-    use_pkg_config=$?
-    if [ "x$use_pkg_config" = "x0" ]; then
-	declare -a pkg_array=$(pkg-config --list-all | grep hdf5-serial)
-	for i in "${pkg_array[@]}"; do echo "$i" | cut --delimiter=" " -f1; done | grep hdf5-serial > /dev/null
-	result=$?
-	if [ "x$result" = "x0" ]; then
-	    cflags=$(pkg-config --cflags-only-I hdf5-serial)
-	    HDF5FLAGS=$(echo " ${cflags}")
-	    ldflags=$(pkg-config --libs hdf5-serial)
-	    HDF5LDFLAGS=$(echo "${ldflags}")
-	else
-	    declare -a pkg_array=$(pkg-config --list-all | grep hdf5)
-	    for i in "${pkg_array[@]}"; do echo "$i" | cut --delimiter=" " -f1; done | grep hdf5 > /dev/null
-	    result=$?
-	    if [ "x$result" = "x0" ]; then
-		cflags=$(pkg-config --cflags-only-I hdf5)
-		HDF5FLAGS=$(echo " ${cflags}")
-		ldflags=$(pkg-config --libs hdf5)
-		HDF5LDFLAGS=$(echo "${ldflags}")
-	    fi
-	fi
+# The paths come, in order of priority, from --with-hdf5; from HDF5_INCLUDE
+# (or HDF5_INC) and HDF5_LIB; from HDF5_HOME, HDF5_ROOT or HDF5_DIR (as set
+# by environment modules); from pkg-config; from the Debian defaults. Each
+# source fills only the paths still missing, so that a module that sets
+# HDF5_LIB and HDF5_HOME gets both its library folder and its headers.
+function hdf5_libdir {
+    # The library folder of an HDF5 root: lib, or lib64 if only it has the library.
+    if ls "$1"/lib/libhdf5.* > /dev/null 2>&1; then
+	echo "$1/lib"
+    elif ls "$1"/lib64/libhdf5.* > /dev/null 2>&1; then
+	echo "$1/lib64"
     else
-	export -p | grep HDF5_ROOT > /dev/null
-	result=$?
-	if [ "x$result" = "x0" ]; then
-	    if [ "x$HDF5FLAGS" = "x" ]; then
-		HDF5FLAGS=" -I${HDF5_ROOT}/include"
-	    fi
-	    if [ "x$HDF5LDFLAGS" = "x" ]; then
-		HDF5LDFLAGS="-L${HDF5_ROOT}/lib -lhdf5"
-	    fi
-	fi
-	export -p | grep HDF5_DIR > /dev/null
-	result=$?
-	if [ "x$result" = "x0" ]; then
-	    if [ "x$HDF5FLAGS" = "x" ]; then
-		HDF5FLAGS=" -I${HDF5_DIR}/include"
-	    fi
-	    if [ "x$HDF5LDFLAGS" = "x" ]; then
-		HDF5LDFLAGS="-L${HDF5_DIR}/lib -lhdf5"
-	    fi
-	fi
-	if [ "x$HDF5FLAGS" = "x" ]; then
-	    HDF5FLAGS=" -I/usr/include/hdf5/serial"
-	fi
-	if [ "x$HDF5LDFLAGS" = "x" ]; then
-	    HDF5LDFLAGS="-L/usr/lib/x86_64-linux-gnu/hdf5/serial -lhdf5"
-	fi
+	echo "$1/lib"
     fi
+}
+hdf5_inc=""
+hdf5_lib=""
+if [ "x$HDF5_WITH" != "x" ]; then
+    hdf5_inc="$HDF5_WITH/include"
+    hdf5_lib=$(hdf5_libdir "$HDF5_WITH")
 else
-    HDF5FLAGS=" -I${HDF5_INCLUDE}"
-    HDF5LDFLAGS="-L${HDF5_LIB} -lhdf5"
+    hdf5_inc="${HDF5_INCLUDE:-${HDF5_INC:-}}"
+    hdf5_lib="${HDF5_LIB:-}"
+    for hdf5_root in "${HDF5_HOME:-}" "${HDF5_ROOT:-}" "${HDF5_DIR:-}"; do
+	if [ "x$hdf5_root" = "x" ]; then continue; fi
+	if [ "x$hdf5_inc" = "x" -a -d "$hdf5_root/include" ]; then hdf5_inc="$hdf5_root/include"; fi
+	if [ "x$hdf5_lib" = "x" ]; then hdf5_lib=$(hdf5_libdir "$hdf5_root"); fi
+    done
+fi
+HDF5FLAGS=""
+HDF5LDFLAGS=""
+if [ "x$hdf5_inc" != "x" ]; then HDF5FLAGS=" -I${hdf5_inc}"; fi
+if [ "x$hdf5_lib" != "x" ]; then HDF5LDFLAGS="-L${hdf5_lib} -lhdf5"; fi
+if [ "x$HDF5FLAGS" = "x" -o "x$HDF5LDFLAGS" = "x" ]; then
+    if pkg-config --version > /dev/null 2>&1; then
+	for hdf5_pkg in hdf5-serial hdf5; do
+	    if pkg-config --exists $hdf5_pkg > /dev/null 2>&1; then
+		if [ "x$HDF5FLAGS" = "x" ]; then
+		    HDF5FLAGS=" $(pkg-config --cflags-only-I $hdf5_pkg)"
+		fi
+		if [ "x$HDF5LDFLAGS" = "x" ]; then
+		    HDF5LDFLAGS="$(pkg-config --libs $hdf5_pkg)"
+		fi
+		break
+	    fi
+	done
+    fi
 fi
 if [ "x$HDF5FLAGS" = "x" ]; then
+    HDF5FLAGS=" -I/usr/include/hdf5/serial"
+fi
+if [ "x$HDF5LDFLAGS" = "x" ]; then
+    HDF5LDFLAGS="-L/usr/lib/x86_64-linux-gnu/hdf5/serial -lhdf5"
+fi
+cat > conf_test_hdf5.cpp <<EOF
+#include <hdf5.h>
+int main() { return (H5open() < 0) ? 1 : 0; }
+EOF
+echo -n "configure: checking for HDF5 header flags... "
+echo -n "configure: checking for HDF5 header flags... " >>configure.log
+echo "configure: compiling the HDF5 test" >>error.log
+$CXX $CLANGFLAGS${INCLUDEFLAGS}${HDF5FLAGS} -c conf_test_hdf5.cpp -o conf_test_hdf5.o > /dev/null 2>>error.log
+if [ "x$?" != "x0" ]; then
+    rm -f conf_test_hdf5.cpp conf_test_hdf5.o
     echo "not found."
-    echo "ERROR: HDF5 headers not found!"
     echo "not found." >>configure.log
-    echo "ERROR: HDF5 headers not found!" >>configure.log
+    echo "ERROR: HDF5 headers not found with${HDF5FLAGS} (see error.log): set HDF5_INCLUDE, HDF5_HOME or --with-hdf5."
+    echo "ERROR: HDF5 headers not found with${HDF5FLAGS} (see error.log): set HDF5_INCLUDE, HDF5_HOME or --with-hdf5." >>configure.log
     exit 2
+fi
+echo "${HDF5FLAGS# }"
+echo "${HDF5FLAGS# }" >>configure.log
+echo -n "configure: checking for HDF5 library flags... "
+echo -n "configure: checking for HDF5 library flags... " >>configure.log
+echo "configure: linking the HDF5 test" >>error.log
+$CXX $CLANGFLAGS conf_test_hdf5.o -o conf_test_hdf5 ${HDF5LDFLAGS} ${LDFLAGS} > /dev/null 2>>error.log
+result=$?
+rm -f conf_test_hdf5.cpp conf_test_hdf5.o conf_test_hdf5
+if [ "x$result" = "x0" ]; then
+    echo "$HDF5LDFLAGS"
+    echo "$HDF5LDFLAGS" >>configure.log
 else
-    echo "$HDF5FLAGS"
-    echo "$HDF5FLAGS" >>configure.log
+    echo "$HDF5LDFLAGS (link test failed)"
+    echo "$HDF5LDFLAGS (link test failed)" >>configure.log
+    echo "WARNING: a test program does not link with ${HDF5LDFLAGS} (see error.log): the build will probably fail. Set HDF5_LIB, HDF5_HOME or --with-hdf5, or add the paths with --with-ldflags."
+    echo "WARNING: a test program does not link with ${HDF5LDFLAGS} (see error.log): the build will probably fail. Set HDF5_LIB, HDF5_HOME or --with-hdf5, or add the paths with --with-ldflags." >>configure.log
 fi
 # End of HDF5 check
 # LAPACK checks
@@ -1113,6 +1212,18 @@ EOF
 	    fi
 	fi
 	rm -f test_magma test_magma.cpp
+	# MAGMA calls LAPACK on the host with its own integer size: linked with
+	# a LAPACK of the other size, the inversions are wrong (MKL reports, for
+	# instance, "Parameter 4 was incorrect on entry to ZGETRF"). Stop then.
+	lapack_ints="none"
+	echo "$LAPACKFLAGS" | grep -q "USE_LAPACK"
+	if [ "x$?" = "x0" ]; then
+	    lapack_ints="32"
+	    echo "$LAPACKFLAGS" | grep -q "LAPACK_ILP64"
+	    if [ "x$?" = "x0" ]; then
+		lapack_ints="64"
+	    fi
+	fi
 	if [ "x$magma_ints" = "x64" ]; then
 	    echo "yes"
 	    echo "yes" >>configure.log
@@ -1122,14 +1233,19 @@ EOF
 	    echo "no"
 	    echo "no" >>configure.log
 	    MAGMAFLAGS=$(echo "$MAGMAFLAGS" | sed 's/ -DMAGMA_ILP64//g')
-	    echo "$LAPACKFLAGS" | grep -q "LAPACK_ILP64"
-	    if [ "x$?" = "x0" ]; then
-		echo "WARNING: MAGMA uses 32-bit integers, while LAPACK is used with 64-bit integers."
-		echo "WARNING: MAGMA uses 32-bit integers, while LAPACK is used with 64-bit integers." >>configure.log
-	    fi
 	else
 	    echo "unknown (keeping the 64-bit integer setting)"
 	    echo "unknown (keeping the 64-bit integer setting)" >>configure.log
+	fi
+	if [ "x$magma_ints" != "xunknown" -a "x$lapack_ints" != "xnone" -a "x$magma_ints" != "x$lapack_ints" ]; then
+	    if [ "x$magma_ints" = "x32" ]; then
+		mismatch_hint="configure with --disable-ilp64 (and a LAPACK with 32-bit integers), or give a MAGMA built with 64-bit integers with --with-magma=PATH"
+	    else
+		mismatch_hint="configure with --enable-ilp64 (and a LAPACK with 64-bit integers), or give a MAGMA built with 32-bit integers with --with-magma=PATH"
+	    fi
+	    echo "ERROR: MAGMA uses ${magma_ints}-bit integers, while LAPACK is used with ${lapack_ints}-bit ones: the matrix inversions would be wrong. To fix it, ${mismatch_hint}; or build without MAGMA (--without-magma) or without LAPACK (--without-lapack)."
+	    echo "ERROR: MAGMA uses ${magma_ints}-bit integers, while LAPACK is used with ${lapack_ints}-bit ones: the matrix inversions would be wrong. To fix it, ${mismatch_hint}; or build without MAGMA (--without-magma) or without LAPACK (--without-lapack)." >>configure.log
+	    exit 2
 	fi
     fi
 else
@@ -1320,6 +1436,43 @@ EOF
 	fi
     fi
     rm -f conf_test_offload.cpp
+    OFFLOAD_HEADERS_FAIL="no"
+    if [ "x$result" = "x0" ]; then
+	# The test above uses no standard header, while the sources offload
+	# code that includes them: a compiler can offload the test and still
+	# fail on the C and C++ headers in the device compilation (for
+	# instance, clang with GPU wrapper headers that do not match the C++
+	# library). Compile, with the same flags, a target region in a file
+	# that includes the headers of the sources and uses their complex type.
+	cat > conf_test_offload_headers.cpp <<EOF
+#include <complex.h>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <omp.h>
+
+int main(int argc, char** argv) {
+  const int size = 16;
+  __complex__ double *values = new __complex__ double[size];
+  for (int i = 0; i < size; i++) values[i] = 1.0 * i;
+#pragma omp target teams distribute parallel for map(tofrom:values[0:size])
+  for (int i = 0; i < size; i++) {
+    values[i] = values[i] * values[i];
+  }
+  std::string text = std::to_string(__real__ values[size - 1]);
+  printf("%s", text.c_str());
+  delete[] values;
+  return 0;
+}
+EOF
+	echo "configure: compiling the offload test with the standard headers" >>error.log
+	eval $CXX${CLANGFLAGS} -fopenmp ${OFFLOADFLAGS} -c conf_test_offload_headers.cpp -o conf_test_offload_headers.o > /dev/null 2>>error.log
+	if [ "x$?" != "x0" ]; then
+	    result=1
+	    OFFLOAD_HEADERS_FAIL="yes"
+	fi
+	rm -f conf_test_offload_headers.cpp conf_test_offload_headers.o
+    fi
     if [ "x$result" = "x0" ]; then
 	echo "yes"
 	echo "yes" >>configure.log
@@ -1330,6 +1483,18 @@ EOF
 	if [ "x${OMPFLAGS}" = "x" ]; then
 	    OFFLOADFLAGS=" -fopenmp${OFFLOADFLAGS}"
 	fi
+	# The double-double inversion (USE_QUADRUPLE=1) runs through OpenMP
+	# offload.
+	if [ "x$QUADS" != "xno" ]; then
+	    OFFLOADFLAGS="${OFFLOADFLAGS} -DENABLE_QUADS"
+	fi
+    elif [ "x$OFFLOAD_HEADERS_FAIL" = "xyes" ]; then
+	echo "no (the standard headers fail in offloaded code)"
+	echo "no (the standard headers fail in offloaded code)" >>configure.log
+	echo "WARNING: $CXX offloads a simple test, but the C and C++ standard headers do not compile in offloaded code (see error.log): GPU offload is disabled. This is usually a mismatch between the GPU wrapper headers of the compiler and the C++ library."
+	echo "WARNING: $CXX offloads a simple test, but the C and C++ standard headers do not compile in offloaded code (see error.log): GPU offload is disabled. This is usually a mismatch between the GPU wrapper headers of the compiler and the C++ library." >>configure.log
+	OFFLOADFLAGS=""
+	OFFLOADLDFLAGS=""
     else
 	echo "no"
 	echo "no" >>configure.log
@@ -1353,6 +1518,16 @@ if [ "x$CXXLDFLAGS" = "x" ]; then
 	CXXLDFLAGS="${ASNEEDED}-Llibnptm -lnptm ${HDF5LDFLAGS} ${LDFLAGS} ${LAPACKLDFLAGS} ${CUBLASLDFLAGS} ${MAGMALDFLAGS} ${OFFLOADLDFLAGS}${OMPLDFLAGS}"
     fi
 fi
+# The sanitizers are added also to user-defined flags: undefined behaviour
+# stops the program (-fno-sanitize-recover), so that tests fail on it.
+if [ "x$ENABLE_SANITIZERS" = "xyes" ]; then
+    SANITIZEFLAGS=" -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+    CXXFLAGS="${CXXFLAGS}${SANITIZEFLAGS}"
+    CXXLDFLAGS="${CXXLDFLAGS}${SANITIZEFLAGS}"
+fi
+# The flags of --with-cflags come last, so that they can override the
+# detected ones (e.g. -O0); they are not used by the tests above.
+CXXFLAGS="${CXXFLAGS}${EXTRA_CXXFLAGS}"
 
 if [ "x$FFLAGS" != "x" ]; then
     FCFLAGS=$FFLAGS
@@ -1368,6 +1543,18 @@ if [ "x${CXX_DBG}" = "x" ]; then
 else
     echo "INFO: gdb is enabled."
     echo "INFO: gdb is enabled." >>configure.log
+fi
+if [ "x${EXTRA_CXXFLAGS}" != "x" ]; then
+    echo "INFO: additional C++ flags (--with-cflags):${EXTRA_CXXFLAGS}."
+    echo "INFO: additional C++ flags (--with-cflags):${EXTRA_CXXFLAGS}." >>configure.log
+fi
+if [ "x$ENABLE_SANITIZERS" = "xyes" ]; then
+    echo "INFO: address and undefined behaviour sanitizers are enabled."
+    echo "INFO: address and undefined behaviour sanitizers are enabled." >>configure.log
+    if [ "x${OFFLOADFLAGS}" != "x" ] || [ "x${MAGMAFLAGS}" != "x" ] || [ "x${CUBLASFLAGS}" != "x" ]; then
+	echo "WARNING: the sanitizers are meant for CPU builds: GPU code may not run with them."
+	echo "WARNING: the sanitizers are meant for CPU builds: GPU code may not run with them." >>configure.log
+    fi
 fi
 if [ "x${OMPFLAGS}" = "x" ]; then
     echo "INFO: OpenMP is disabled."
@@ -1431,6 +1618,16 @@ if [ "x${OFFLOADFLAGS}" = "x" ]; then
 else
     echo "INFO: GPU offload through OpenMP is enabled (${OFFLOAD_COMPILER}, ${OFFLOAD_TARGET}, ${OFFLOAD_ARCH})."
     echo "INFO: GPU offload through OpenMP is enabled (${OFFLOAD_COMPILER}, ${OFFLOAD_TARGET}, ${OFFLOAD_ARCH})." >>configure.log
+fi
+if [ "x$(echo "${OFFLOADFLAGS}" | grep -e '-DENABLE_QUADS')" != "x" ]; then
+    echo "INFO: double-double precision inversion (USE_QUADRUPLE=1) is enabled."
+    echo "INFO: double-double precision inversion (USE_QUADRUPLE=1) is enabled." >>configure.log
+elif [ "x$QUADS" = "xyes" ]; then
+    echo "WARNING: double-double precision inversion requested, but it needs GPU offload, which is disabled."
+    echo "WARNING: double-double precision inversion requested, but it needs GPU offload, which is disabled." >>configure.log
+else
+    echo "INFO: double-double precision inversion (USE_QUADRUPLE=1) is disabled."
+    echo "INFO: double-double precision inversion (USE_QUADRUPLE=1) is disabled." >>configure.log
 fi
 if [ "x${LIBMODE}" = "xstatic" ]; then
     echo "INFO: configured to build static proprietary libraries."
